@@ -99,6 +99,7 @@ def init_db():
         exam_id TEXT NOT NULL,
         user_id INTEGER NOT NULL,
         name TEXT NOT NULL,
+        username TEXT,
         score INTEGER DEFAULT 0,
         attempted INTEGER DEFAULT 0,
         completed INTEGER DEFAULT 0,
@@ -121,6 +122,10 @@ def init_db():
         con.execute("ALTER TABLE papers ADD COLUMN join_window_seconds INTEGER NOT NULL DEFAULT 60")
     if "start_time" not in paper_columns:
         con.execute("ALTER TABLE papers ADD COLUMN start_time TEXT NOT NULL DEFAULT '00:00'")
+
+    result_columns = {row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()}
+    if "username" not in result_columns:
+        con.execute("ALTER TABLE results ADD COLUMN username TEXT")
 
     question_columns = {
         row[1] for row in con.execute("PRAGMA table_info(questions)").fetchall()
@@ -796,9 +801,12 @@ async def start_exam(q, context):
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start=exam_{exam_id}"
     await q.answer()
-    await q.message.reply_text(f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nलिंक (Start Time नंतर Join Window मध्येच प्रवेश):\n{link}")
+    start_button = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]])
+    await q.message.reply_text(
+        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nविद्यार्थ्यांना खालील बटण द्या:",
+        reply_markup=start_button, protect_content=True)
     if CHANNEL_ID:
-        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nसहभाग लिंक: {link}", protect_content=True)
+        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nपरीक्षेत सहभागी होण्यासाठी खालील बटण दाबा:", reply_markup=start_button, protect_content=True)
         except Exception: log.exception("Channel announcement failed")
     monitor_task = asyncio.create_task(exam_monitor(context.application, exam_id))
 
@@ -930,9 +938,9 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     con.execute("""
-        INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,NULL)
-    """, (exam_id, user.id, user.full_name, 0, 0, 0))
+        INSERT INTO results(exam_id,user_id,name,username,score,attempted,completed,elapsed_seconds)
+        VALUES(?,?,?,?,?,?,?,NULL)
+    """, (exam_id, user.id, user.full_name, user.username, 0, 0, 0))
     con.commit()
     con.close()
 
@@ -1201,7 +1209,7 @@ async def show_results(q, paper_id=None):
 
     exam_id, total = latest
     rows = con.execute("""
-        SELECT r.user_id,r.name,r.score,r.attempted,r.elapsed_seconds,r.completed,
+        SELECT r.user_id,r.name,r.username,r.score,r.attempted,r.elapsed_seconds,r.completed,
                (SELECT COUNT(*) FROM exam_answers ea WHERE ea.exam_id=r.exam_id AND ea.user_id=r.user_id AND ea.is_correct=1)
         FROM results r WHERE r.exam_id=?
         ORDER BY 7 DESC,
@@ -1218,10 +1226,11 @@ async def show_results(q, paper_id=None):
 
     output = f"🏆 MPSC Chaha Pani निकाल\nएकूण प्रश्न: {total}\n\n"
 
-    for rank, (user_id, name, score, attempted, elapsed, completed, right_count) in enumerate(rows, 1):
+    for rank, (user_id, name, username, score, attempted, elapsed, completed, right_count) in enumerate(rows, 1):
         seconds = int(elapsed or 0)
         time_text = f"{seconds//60} मि. {seconds%60} से."
-        output += f"{rank}. {name} (@{user_id}) — {float(score):.2f} गुण — {right_count} बरोबर — {time_text}\n"
+        display_name = f"@{username}" if username else name
+        output += f"{rank}. {display_name} — {float(score):.2f} गुण — {time_text}\n"
 
     for i in range(0, len(output), 3500):
         await q.message.reply_text(output[i:i+3500])
@@ -1261,7 +1270,7 @@ async def show_dashboard(q):
     await q.message.reply_text(summary)
 
     students = con.execute("""
-        SELECT r.user_id,r.name,r.score,r.attempted,r.elapsed_seconds,r.completed,
+        SELECT r.user_id,r.name,r.username,r.score,r.attempted,r.elapsed_seconds,r.completed,
                (SELECT COUNT(*) FROM exam_answers ea WHERE ea.exam_id=r.exam_id AND ea.user_id=r.user_id AND ea.is_correct=1)
         FROM results r WHERE r.exam_id=?
         ORDER BY 7 DESC,
@@ -1269,9 +1278,10 @@ async def show_dashboard(q):
                  r.score DESC, r.name COLLATE NOCASE
     """, (exam_id,)).fetchall()
 
-    for rank, (user_id, name, score, attempted, elapsed, completed, right_count) in enumerate(students, 1):
+    for rank, (user_id, name, username, score, attempted, elapsed, completed, right_count) in enumerate(students, 1):
         elapsed_text = "नोंद नाही" if elapsed is None else f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
-        lines = [f"🏅 {rank}. {name} (@{user_id}) — {float(score):.2f} गुण — {right_count} बरोबर — {elapsed_text}"]
+        display_name = f"@{username}" if username else name
+        lines = [f"🏅 {rank}. {display_name} — {float(score):.2f} गुण — {elapsed_text}"]
         answers = con.execute("""
             SELECT eq.position, q.question, q.a, q.b, q.c, q.d, q.correct,
                    ea.selected_original, ea.is_correct, ea.time_taken_seconds
