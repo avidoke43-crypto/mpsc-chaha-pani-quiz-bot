@@ -535,7 +535,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     con.execute("""
         INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,NULL)
+        VALUES(?,?,?,?,?,?,?)
     """, (exam_id, user.id, user.full_name, 0, 0, 0, None))
     con.commit()
     con.close()
@@ -636,8 +636,7 @@ async def run_student(application, uid, exam_id):
                 await application.bot.edit_message_reply_markup(
                     chat_id=uid,
                     message_id=p["message_id"],
-                    repl
-y_markup=None)
+                    reply_markup=None
                 )
             except Exception:
                 pass
