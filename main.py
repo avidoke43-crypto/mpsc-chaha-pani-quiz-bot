@@ -448,16 +448,8 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         con = db()
         con.execute(f"UPDATE papers SET {key}=? WHERE paper_id=?", (value, paper_id))
         con.commit(); con.close()
-        sequence = {"paper_edit_name": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
-                    "paper_edit_start": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
-                    "paper_edit_minutes": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
-        if mode in sequence:
-            next_mode, prompt = sequence[mode]
-            context.user_data["mode"] = next_mode
-            await update.message.reply_text("सेव्ह झाले. " + prompt)
-        else:
-            context.user_data.clear()
-            await update.message.reply_text("✅ प्रश्नपत्रिकेची सर्व माहिती अपडेट झाली.")
+        context.user_data.clear()
+        await update.message.reply_text("✅ बदल सेव्ह झाला.")
         return
 
     if mode == "paper_name":
@@ -978,12 +970,14 @@ async def send_current_question(application, uid, p):
         )
     ] for i, (value, _) in enumerate(options)]
     keyboard.append([InlineKeyboardButton("⏭️ स्किप", callback_data=f"skip:{uid}:{p['index']}")])
+    p["keyboard"] = keyboard
 
-    msg = await application.bot.send_message(
-        uid,
-        f"📚 MPSC Chaha Pani\n\n"
+    base_text = (f"📚 MPSC Chaha Pani\n\n"
         f"प्रश्न {p['index']+1}/{len(p['questions'])}\n\n{question}\n\n"
-        "उत्तर निवडल्यानंतर पुढील प्रश्न दिसेल.",
+        "उत्तर निवडल्यानंतर पुढील प्रश्न दिसेल.")
+    p["question_base_text"] = base_text
+    msg = await application.bot.send_message(
+        uid, base_text + "\n\n⏳ उरलेला वेळ: मोजत आहे...",
         reply_markup=InlineKeyboardMarkup(keyboard), protect_content=True
     )
     p["message_id"] = msg.message_id
@@ -992,13 +986,16 @@ async def send_current_question(application, uid, p):
 async def student_timer(application, uid, p, exam_id):
     """Show a live countdown of the full exam duration in the student's private chat."""
     try:
-        msg = await application.bot.send_message(uid, "⏳ उरलेला वेळ मोजत आहे...", protect_content=True)
-        p["timer_message_id"] = msg.message_id
         while active_exam and active_exam.get("id") == exam_id and active_exam.get("active") and not p.get("submitted"):
             remaining = max(0, int(active_exam["deadline"] - time.monotonic() + 0.999))
             mins, secs = divmod(remaining, 60)
             try:
-                await application.bot.edit_message_text(chat_id=uid, message_id=msg.message_id, text=f"⏳ परीक्षेसाठी उरलेला वेळ: {mins:02d}:{secs:02d}")
+                if p.get("message_id") and p.get("question_base_text"):
+                    await application.bot.edit_message_text(
+                        chat_id=uid, message_id=p["message_id"],
+                        text=p["question_base_text"] + f"\n\n⏳ उरलेला वेळ: {mins:02d}:{secs:02d}",
+                        reply_markup=None if p.get("submitted") else InlineKeyboardMarkup(p.get("keyboard", [])),
+                        protect_content=True)
             except Exception:
                 pass
             if remaining <= 0:
@@ -1059,10 +1056,16 @@ async def send_delayed_result(application, uid, exam_id, count, score, attempted
     """Deliver final result and answer review after the exam has ended."""
     try:
         con=db()
-        rows=con.execute("SELECT score,attempted,elapsed_seconds FROM results WHERE exam_id=? ORDER BY score DESC, elapsed_seconds ASC",(exam_id,)).fetchall()
+        rows=con.execute("""
+            SELECT r.user_id,r.score,r.elapsed_seconds,
+                   (SELECT COUNT(*) FROM exam_answers ea WHERE ea.exam_id=r.exam_id AND ea.user_id=r.user_id AND ea.is_correct=1)
+            FROM results r WHERE r.exam_id=?
+            ORDER BY 4 DESC, CASE WHEN r.elapsed_seconds IS NULL THEN 999999999 ELSE r.elapsed_seconds END ASC, r.score DESC
+        """,(exam_id,)).fetchall()
+        my_right=con.execute("SELECT COUNT(*) FROM exam_answers WHERE exam_id=? AND user_id=? AND is_correct=1",(exam_id,uid)).fetchone()[0]
         rank=1
         for row in rows:
-            if row[0] == score and row[2] == elapsed: break
+            if row[0] == uid: break
             rank += 1
         review_rows=con.execute("""
             SELECT q.question,q.a,q.b,q.c,q.d,q.correct,COALESCE(q.explanation,''),
@@ -1198,12 +1201,12 @@ async def show_results(q, paper_id=None):
 
     exam_id, total = latest
     rows = con.execute("""
-        SELECT name,score,attempted,elapsed_seconds,completed
-        FROM results WHERE exam_id=?
-        ORDER BY score DESC,
-                 CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END ASC,
-                 completed DESC,
-                 name COLLATE NOCASE ASC
+        SELECT r.user_id,r.name,r.score,r.attempted,r.elapsed_seconds,r.completed,
+               (SELECT COUNT(*) FROM exam_answers ea WHERE ea.exam_id=r.exam_id AND ea.user_id=r.user_id AND ea.is_correct=1)
+        FROM results r WHERE r.exam_id=?
+        ORDER BY 7 DESC,
+                 CASE WHEN r.elapsed_seconds IS NULL THEN 999999999 ELSE r.elapsed_seconds END ASC,
+                 r.score DESC, r.name COLLATE NOCASE ASC
     """, (exam_id,)).fetchall()
 
     con.close()
@@ -1215,20 +1218,10 @@ async def show_results(q, paper_id=None):
 
     output = f"🏆 MPSC Chaha Pani निकाल\nएकूण प्रश्न: {total}\n\n"
 
-    for rank, (name, score, attempted, elapsed, completed) in enumerate(rows, 1):
-        if elapsed is None:
-            time_text = "वेळ नोंद नाही"
-        else:
-            seconds = int(elapsed)
-            time_text = f"{seconds//60} मिनिटे {seconds%60} सेकंद"
-
-        state = "सबमिट" if completed else "अपूर्ण"
-
-        output += (
-            f"{rank}. {name}\n"
-            f"गुण: {float(score):.2f}/{total} | उत्तर दिले: {attempted}\n"
-            f"वेळ: {time_text} | स्थिती: {state}\n\n"
-        )
+    for rank, (user_id, name, score, attempted, elapsed, completed, right_count) in enumerate(rows, 1):
+        seconds = int(elapsed or 0)
+        time_text = f"{seconds//60} मि. {seconds%60} से."
+        output += f"{rank}. {name} (@{user_id}) — {float(score):.2f} गुण — {right_count} बरोबर — {time_text}\n"
 
     for i in range(0, len(output), 3500):
         await q.message.reply_text(output[i:i+3500])
@@ -1268,23 +1261,17 @@ async def show_dashboard(q):
     await q.message.reply_text(summary)
 
     students = con.execute("""
-        SELECT user_id,name,score,attempted,elapsed_seconds,completed
-        FROM results WHERE exam_id=?
-        ORDER BY score DESC,
-                 CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END,
-                 name COLLATE NOCASE
+        SELECT r.user_id,r.name,r.score,r.attempted,r.elapsed_seconds,r.completed,
+               (SELECT COUNT(*) FROM exam_answers ea WHERE ea.exam_id=r.exam_id AND ea.user_id=r.user_id AND ea.is_correct=1)
+        FROM results r WHERE r.exam_id=?
+        ORDER BY 7 DESC,
+                 CASE WHEN r.elapsed_seconds IS NULL THEN 999999999 ELSE r.elapsed_seconds END,
+                 r.score DESC, r.name COLLATE NOCASE
     """, (exam_id,)).fetchall()
 
-    for rank, (user_id, name, score, attempted, elapsed, completed) in enumerate(students, 1):
-        elapsed_text = "नोंद नाही" if elapsed is None else (
-            f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
-        )
-        status_text = "सबमिट" if completed else "अपूर्ण"
-        lines = [
-            f"🏅 रँक: {rank} — {name}",
-            f"गुण: {float(score):.2f}/{total_questions} | सोडवलेले: {attempted}/{total_questions}",
-            f"एकूण वेळ: {elapsed_text} | स्थिती: {status_text}",
-        ]
+    for rank, (user_id, name, score, attempted, elapsed, completed, right_count) in enumerate(students, 1):
+        elapsed_text = "नोंद नाही" if elapsed is None else f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
+        lines = [f"🏅 {rank}. {name} (@{user_id}) — {float(score):.2f} गुण — {right_count} बरोबर — {elapsed_text}"]
         answers = con.execute("""
             SELECT eq.position, q.question, q.a, q.b, q.c, q.d, q.correct,
                    ea.selected_original, ea.is_correct, ea.time_taken_seconds
@@ -1334,7 +1321,12 @@ async def show_paper_list(q):
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका नाहीत."); return
     for pid,name,start_time,count,minutes,join_secs,added in rows:
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ नाव / वेळ / Join Window एडिट", callback_data=f"paperedit:{pid}")],[InlineKeyboardButton("📝 प्रश्न बदला",callback_data=f"paperreplace:{pid}")]])
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ प्रश्नपत्रिकेचे नाव", callback_data=f"paperfield:name:{pid}")],
+            [InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}"), InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
+            [InlineKeyboardButton("🚪 Join Window", callback_data=f"paperfield:join:{pid}")],
+            [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")]
+        ])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nप्रश्नसंख्या: {count}\n"
             f"Start Time: {start_time}\nवेळ: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
@@ -1402,6 +1394,16 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "paper_list":
         await show_paper_list(q)
+
+    elif data.startswith("paperfield:"):
+        _, field, paper_id = data.split(":")
+        modes = {"name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
+                 "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
+                 "minutes": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
+                 "join": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
+        mode, prompt = modes[field]
+        context.user_data.clear(); context.user_data.update({"paper_id": int(paper_id), "mode": mode})
+        await q.answer(); await q.message.reply_text(prompt)
 
     elif data.startswith("paperedit:"):
         paper_id = int(data.split(":")[1])
