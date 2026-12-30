@@ -636,37 +636,26 @@ async def start_exam(q, context):
     student_tasks = {}
 
     await q.answer()
-    notice = (
-        "🚀 MPSC Chaha Pani परीक्षा सुरू!\n\n"
-        f"प्रश्न: {count}\n"
-        f"एकूण वेळ: {minutes} मिनिटे\n"
-        "प्रत्येक प्रश्नाला स्वतंत्र वेळ नाही.\n"
-        "किमान 3 मिनिटांनंतर टेस्ट सबमिट करता येईल.\n\n"
-        "सहभागी होण्यासाठी बॉटच्या वैयक्तिक Chat मध्ये /join पाठवा."
-    )
     me = await context.bot.get_me()
     exam_link = f"https://t.me/{me.username}?start=exam_{exam_id}"
-    notice += "\n\nविद्यार्थ्यांना टेस्ट सुरू करण्यासाठी खालील बटण दाबायला सांगा."
-    start_keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=exam_link)]
-    ])
-
-    # Admin receives the shareable test message with the Start Test button.
-    await q.message.reply_text(
-        notice + f"\n\nटेस्ट लिंक: {exam_link}",
-        reply_markup=start_keyboard
+    notice = (
+        "🚀 MPSC Chaha Pani – नवीन टेस्ट!\n\n"
+        f"प्रश्न: {count}\n"
+        f"एकूण वेळ: {minutes} मिनिटे\n\n"
+        "टेस्ट सुरू करण्यासाठी खालील बटण दाबा."
     )
-
-    # If CHANNEL_ID points to the target channel/group, publish the same button there.
+    # Keep this message forwardable for admins; do not enable protect_content.
+    start_keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=exam_link)
+    ]])
+    await q.message.reply_text(notice, reply_markup=start_keyboard)
     if CHANNEL_ID:
         try:
             await context.bot.send_message(
-                chat_id=CHANNEL_ID,
-                text=notice,
-                reply_markup=start_keyboard
+                CHANNEL_ID, notice, reply_markup=start_keyboard
             )
         except Exception:
-            log.exception("Channel/group announcement failed")
+            log.exception("Channel announcement failed")
     monitor_task = asyncio.create_task(
         exam_monitor(context.application, exam_id)
     )
