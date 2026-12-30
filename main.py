@@ -290,15 +290,21 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if mode == "bulk_question":
         import re
-        lines = [line.strip() for line in text_value.splitlines() if line.strip()]
-        if len(lines) < 5:
+        # प्रश्नातील सर्व ओळी पहिल्या रिकाम्या ओळीपर्यंत घ्या.
+        # त्या रिकाम्या ओळीनंतर फक्त 1/2/3/4 किंवा १/२/३/४ ने सुरू होणाऱ्या ओळी पर्याय आहेत.
+        parts = re.split(r"\r?\n\s*\r?\n", text_value, maxsplit=1)
+        if len(parts) != 2:
             await update.message.reply_text(
-                "❌ फॉरमॅट चुकीचा आहे. प्रश्न आणि चार पर्याय वेगवेगळ्या ओळींमध्ये पाठवा.\n\n"
-                "उदाहरण:\nप्रश्न लिहा?\n\n1) पहिला पर्याय\n2) दुसरा पर्याय\n3) तिसरा पर्याय\n4) चौथा पर्याय ✅"
+                "❌ प्रश्न आणि पर्याय यांच्या मध्ये एक रिकामी ओळ ठेवा.\n\n"
+                "उदाहरण:\nभारताची राजधानी कोणती?\nराजधानी कोणत्या राज्यात आहे?\n\n"
+                "1) मुंबई\n2) पुणे\n3) नवी दिल्ली ✅\n4) कोलकाता"
             )
             return
-        question = lines[0]
-        option_lines = lines[1:]
+        question = parts[0].strip()
+        option_lines = [line.strip() for line in parts[1].splitlines() if line.strip()]
+        if not question:
+            await update.message.reply_text("❌ प्रश्न रिकामा आहे. रिकाम्या ओळीच्या वर प्रश्न लिहा.")
+            return
         parsed = []
         correct = None
         pattern = re.compile(r"^\s*([1-4१-४])\s*[.)、:-]?\s*(.*?)\s*$")
@@ -308,7 +314,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             clean = line.replace("✅", "").replace("✔", "").replace("✓", "").strip()
             match = pattern.match(clean)
             if not match:
-                await update.message.reply_text("❌ प्रत्येक पर्याय 1), 2), 3), 4) अशा क्रमांकाने सुरू करा.")
+                await update.message.reply_text("❌ रिकाम्या ओळीनंतर फक्त 1), 2), 3), 4) किंवा १), २), ३), ४) असे क्रमांकित पर्याय द्या. A/B/C/D ग्राह्य धरले जाणार नाहीत.")
                 return
             number = digits.get(match.group(1), match.group(1))
             parsed.append((int(number), match.group(2).strip()))
@@ -640,17 +646,17 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["stage"] += 1
 
     prompts = [
-        "पर्याय A लिहा:", "पर्याय B लिहा:",
-        "पर्याय C लिहा:", "पर्याय D लिहा:"
+        "पर्याय 1 लिहा:", "पर्याय 2 लिहा:",
+        "पर्याय 3 लिहा:", "पर्याय 4 लिहा:"
     ]
     if stage < 4:
         await update.message.reply_text(prompts[stage])
     else:
         keyboard = [
-            [InlineKeyboardButton("A", callback_data="correct:0"),
-             InlineKeyboardButton("B", callback_data="correct:1")],
-            [InlineKeyboardButton("C", callback_data="correct:2"),
-             InlineKeyboardButton("D", callback_data="correct:3")]
+            [InlineKeyboardButton("1", callback_data="correct:0"),
+             InlineKeyboardButton("2", callback_data="correct:1")],
+            [InlineKeyboardButton("3", callback_data="correct:2"),
+             InlineKeyboardButton("4", callback_data="correct:3")]
         ]
         await update.message.reply_text(
             "योग्य उत्तर निवडा:",
