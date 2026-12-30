@@ -86,7 +86,8 @@ def init_db():
         question_count INTEGER NOT NULL,
         total_minutes INTEGER NOT NULL,
         status TEXT NOT NULL,
-        paper_id INTEGER
+        paper_id INTEGER,
+        scheduled_start_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS exam_questions (
@@ -152,6 +153,8 @@ def init_db():
     exam_columns = {row[1] for row in con.execute("PRAGMA table_info(exams)").fetchall()}
     if "paper_id" not in exam_columns:
         con.execute("ALTER TABLE exams ADD COLUMN paper_id INTEGER")
+    if "scheduled_start_at" not in exam_columns:
+        con.execute("ALTER TABLE exams ADD COLUMN scheduled_start_at TEXT")
 
     result_columns = {
         row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()
@@ -208,10 +211,60 @@ def is_admin(uid):
     return uid in ADMIN_IDS
 
 
+def restore_scheduled_exam(exam_id=None):
+    """Rebuild a scheduled/running exam after a Railway process restart."""
+    global active_exam
+    con = db()
+    if exam_id:
+        row = con.execute(
+            "SELECT e.exam_id,e.question_count,e.total_minutes,e.paper_id,e.scheduled_start_at,p.name,p.join_window_seconds "
+            "FROM exams e JOIN papers p ON p.paper_id=e.paper_id "
+            "WHERE e.exam_id=? AND e.status IN ('scheduled','active')", (exam_id,)
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT e.exam_id,e.question_count,e.total_minutes,e.paper_id,e.scheduled_start_at,p.name,p.join_window_seconds "
+            "FROM exams e JOIN papers p ON p.paper_id=e.paper_id "
+            "WHERE e.status IN ('scheduled','active') ORDER BY e.started_at DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        con.close()
+        return None
+    eid,count,minutes,paper_id,scheduled_text,name,join_secs = row
+    if not scheduled_text:
+        con.close()
+        return None
+    questions = con.execute(
+        "SELECT q.subject,q.id,q.question,q.a,q.b,q.c,q.d,q.correct "
+        "FROM exam_questions eq JOIN questions q ON q.id=eq.question_id "
+        "WHERE eq.exam_id=? ORDER BY eq.position", (eid,)
+    ).fetchall()
+    con.close()
+    scheduled = datetime.datetime.fromisoformat(scheduled_text)
+    now = datetime.datetime.now(scheduled.tzinfo)
+    delay = (scheduled-now).total_seconds()
+    now_mono = time.monotonic()
+    start_mono = now_mono + delay
+    active_exam = {
+        "id":eid,"name":name,"questions":[tuple(r[1:]) for r in questions],
+        "count":count,"minutes":minutes,"started":start_mono,
+        "join_deadline":start_mono+join_secs,
+        "deadline":start_mono+minutes*60,"active":True,
+        "scheduled":delay>0,"start_delay":max(0.0,delay),"paper_id":paper_id
+    }
+    return active_exam
+
+
 # ---------- COMMON ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args and context.args[0].startswith("exam_"):
         requested_exam = context.args[0][5:]
+        if not active_exam or active_exam.get("id") != requested_exam:
+            restore_scheduled_exam(requested_exam)
+            if active_exam and active_exam.get("id") == requested_exam:
+                global monitor_task
+                if monitor_task is None or monitor_task.done():
+                    monitor_task = asyncio.create_task(exam_monitor(context.application, requested_exam))
         if active_exam and active_exam.get("id") == requested_exam and active_exam.get("active"):
             await join_exam(update, context)
             return
@@ -804,7 +857,7 @@ async def start_exam(q, context):
     delay = (scheduled - now).total_seconds()
     exam_id = uuid.uuid4().hex
     con = db()
-    con.execute("INSERT INTO exams(exam_id,question_count,total_minutes,status,paper_id) VALUES(?,?,?,?,?)", (exam_id,count,minutes,"scheduled",paper_id))
+    con.execute("INSERT INTO exams(exam_id,question_count,total_minutes,status,paper_id,scheduled_start_at) VALUES(?,?,?,?,?,?)", (exam_id,count,minutes,"scheduled",paper_id,scheduled.isoformat()))
     for pos,row in enumerate(questions):
         con.execute("INSERT INTO exam_questions(exam_id,position,question_id) VALUES(?,?,?)",(exam_id,pos,row[0]))
     con.commit(); con.close()
@@ -1442,16 +1495,33 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         # The share message must point to the actual scheduled exam ID, not the
         # paper database ID. Students receive only one button: Start Test.
+        if not active_exam or active_exam.get("paper_id") != paper_id:
+            restore_scheduled_exam()
         if not active_exam or not active_exam.get("active") or active_exam.get("paper_id") != paper_id:
-            await q.message.reply_text("आधी या प्रश्नपत्रिकेची परीक्षा शेड्यूल करा. त्यानंतर पुन्हा 'टेस्ट शेअर करा' दाबा.")
+            await q.message.reply_text("या प्रश्नपत्रिकेची सक्रिय/शेड्यूल केलेली परीक्षा सापडली नाही. आधी परीक्षा सुरू/शेड्यूल करा.")
             return
         me = await context.bot.get_me()
         link = f"https://t.me/{me.username}?start=exam_{active_exam['id']}"
         student_markup = InlineKeyboardMarkup([
             [InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]
         ])
+        # Forwardable student notice: keep the deep link only inside the button.
+        paper_info = db()
+        paper_row = paper_info.execute(
+            "SELECT start_time,total_minutes,join_window_seconds FROM papers WHERE paper_id=?",
+            (paper_id,)
+        ).fetchone()
+        paper_info.close()
+        start_time, minutes, join_secs = paper_row if paper_row else ("निर्धारित", active_exam.get("minutes", 0), 0)
+        share_text = (
+            f"📄 {active_exam['name']}\n"
+            f"🕚 Start Time: {start_time}\n"
+            f"⏱️ वेळ: {minutes} मिनिटे\n"
+            f"🚪 Join Window: {join_secs} सेकंद\n\n"
+            f"खालील बटण दाबून टेस्ट सुरू करा. 👇"
+        )
         await q.message.reply_text(
-            f"📄 {active_exam['name']}\n\nविद्यार्थ्यांना पाठवण्यासाठी हा मेसेज Telegram मधून Forward करा. विद्यार्थ्यांना फक्त 'स्टार्ट टेस्ट' बटण दिसेल.",
+            share_text,
             reply_markup=student_markup,
             protect_content=False
         )
