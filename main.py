@@ -113,7 +113,13 @@ def init_db():
     if "elapsed_seconds" not in result_columns:
         con.execute("ALTER TABLE results ADD COLUMN elapsed_seconds REAL")
 
-    defaults = {"question_count": "20", "total_minutes": "15"}
+    answer_columns = {
+        row[1] for row in con.execute("PRAGMA table_info(exam_answers)").fetchall()
+    }
+    if "time_taken_seconds" not in answer_columns:
+        con.execute("ALTER TABLE exam_answers ADD COLUMN time_taken_seconds REAL")
+
+    defaults = {"question_count": "20", "total_minutes": "15", "min_submit_minutes": "3"}
     for key, value in defaults.items():
         con.execute(
             "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
@@ -173,10 +179,13 @@ def admin_markup():
          InlineKeyboardButton("🗑 प्रश्न डिलीट", callback_data="delete")],
         [InlineKeyboardButton("🔢 परीक्षेतील प्रश्न", callback_data="set_count")],
         [InlineKeyboardButton("🕒 एकूण वेळ (मिनिटे)", callback_data="set_total")],
+        [InlineKeyboardButton("⏱️ किमान सबमिशन वेळ (मिनिटे)", callback_data="set_min_submit")],
         [InlineKeyboardButton("⚙️ सेटिंग पाहा", callback_data="settings")],
         [InlineKeyboardButton("🚀 परीक्षा सुरू", callback_data="start_exam")],
         [InlineKeyboardButton("⛔ परीक्षा बंद", callback_data="stop_exam")],
+        [InlineKeyboardButton("📨 सर्व विद्यार्थ्यांची टेस्ट सबमिट", callback_data="admin_submit_exam")],
         [InlineKeyboardButton("🏆 ताज्या परीक्षेचा निकाल", callback_data="results")],
+        [InlineKeyboardButton("📊 संपूर्ण टेस्ट डॅशबोर्ड", callback_data="dashboard")],
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -224,7 +233,7 @@ async def show_settings(q):
         "⚙️ सध्याची सेटिंग\n\n"
         f"प्रश्नसंख्या: {get_setting('question_count')}\n"
         f"एकूण वेळ: {get_setting('total_minutes')} मिनिटे\n"
-        "किमान सबमिशन वेळ: 3 मिनिटे\n"
+        f"किमान सबमिशन वेळ: {get_setting('min_submit_minutes')} मिनिटे\n"
         "प्रत्येक प्रश्नाला स्वतंत्र वेळ: नाही"
     )
 
@@ -263,23 +272,31 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = "✅ प्रश्न सेव्ह झाला."
         con.commit()
         con.close()
-        context.user_data.clear()
-        await update.message.reply_text(msg + "\\nआता पुढील प्रश्न लिहा:")
+        if context.user_data.get("edit_id"):
+            context.user_data.clear()
+            await update.message.reply_text(msg)
+        else:
+            context.user_data.clear()
+            context.user_data.update({"mode": "add", "stage": 0, "data": {}})
+            await update.message.reply_text(msg + "\nआता पुढील प्रश्न लिहा:")
         return
 
     setting_modes = {
         "set_count": ("question_count", "परीक्षेतील प्रश्नसंख्या"),
-        "set_total": ("total_minutes", "एकूण वेळ (मिनिटे)")
+        "set_total": ("total_minutes", "एकूण वेळ (मिनिटे)"),
+        "set_min_submit": ("min_submit_minutes", "किमान सबमिशन वेळ (मिनिटे)")
     }
     if mode in setting_modes:
         try:
             value = int(text_value)
-            minimum = 3 if mode == "set_total" else 1
+            minimum = 3 if mode == "set_total" else (0 if mode == "set_min_submit" else 1)
             if value < minimum:
                 raise ValueError
         except ValueError:
             if mode == "set_total":
                 await update.message.reply_text("एकूण वेळ किमान 3 मिनिटे असणे आवश्यक आहे.")
+            elif mode == "set_min_submit":
+                await update.message.reply_text("किमान सबमिशन वेळ 0 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
             else:
                 await update.message.reply_text("कृपया 1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
             return
@@ -367,7 +384,7 @@ async def save_question(q, context):
     context.user_data["mode"] = "explanation"
     await q.answer()
     await q.message.reply_text(
-        "📝 या प्रश्नाचे स्पष्टीकरण लिहा.\\n"
+        "📝 या प्रश्नाचे स्पष्टीकरण लिहा.\n"
         "स्पष्टीकरण नको असल्यास '⏭️ स्पष्टीकरण स्किप करा' बटण दाबा.",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("⏭️ स्पष्टीकरण स्किप करा", callback_data="skip_explanation")
@@ -399,9 +416,14 @@ async def finalize_question(q, context, explanation=""):
         msg = "✅ प्रश्न सेव्ह झाला."
     con.commit()
     con.close()
+    is_edit = bool(context.user_data.get("edit_id"))
     context.user_data.clear()
     await q.answer("सेव्ह झाले.")
-    await q.message.reply_text(msg + "\\nआता पुढील प्रश्न लिहा:")
+    if is_edit:
+        await q.message.reply_text(msg)
+    else:
+        context.user_data.update({"mode": "add", "stage": 0, "data": {}})
+        await q.message.reply_text(msg + "\nआता पुढील प्रश्न लिहा:")
 
 
 # ---------- EXAM START / STOP ----------
@@ -413,6 +435,13 @@ async def start_exam(q, context):
 
     count = int(get_setting("question_count"))
     minutes = int(get_setting("total_minutes"))
+    min_submit_minutes = int(get_setting("min_submit_minutes"))
+    if min_submit_minutes > minutes:
+        await q.answer(
+            "किमान सबमिशन वेळ ही एकूण परीक्षेच्या वेळेपेक्षा जास्त असू शकत नाही.",
+            show_alert=True
+        )
+        return
 
     con = db()
     questions = con.execute(
@@ -448,6 +477,7 @@ async def start_exam(q, context):
         "questions": selected,
         "count": count,
         "minutes": minutes,
+        "min_submit_minutes": min_submit_minutes,
         "started": now,
         "deadline": now + minutes * 60,
         "active": True
@@ -522,6 +552,25 @@ async def finish_exam(application, exam_id):
     active_exam = None
 
 
+async def admin_submit_exam(q, application):
+    if not active_exam or not active_exam["active"]:
+        await q.answer("सध्या कोणतीही टेस्ट सुरू नाही.", show_alert=True)
+        return
+
+    exam_id = active_exam["id"]
+    # Admin can submit the test for all participants, including incomplete attempts.
+    for p in participants.values():
+        p["submitted"] = True
+        if p["event"] and not p["event"].is_set():
+            p["event"].set()
+
+    await q.answer("सर्व विद्यार्थ्यांची टेस्ट सबमिट केली.")
+    await q.message.reply_text(
+        "📨 Admin ने सर्व सहभागी विद्यार्थ्यांची टेस्ट सबमिट केली आहे."
+    )
+    await finish_exam(application, exam_id)
+
+
 async def stop_exam(q, application):
     if not active_exam:
         await q.answer("सध्या परीक्षा सुरू नाही.")
@@ -562,8 +611,8 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     con.execute("""
         INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,?)
-    """, (exam_id, user.id, user.full_name, 0, 0, 0, None))
+        VALUES(?,?,?,?,?,?,NULL)
+    """, (exam_id, user.id, user.full_name, 0, 0, 0))
     con.commit()
     con.close()
 
@@ -622,6 +671,7 @@ async def run_student(application, uid, exam_id):
 
             p["event"].clear()
             p["answer"] = None
+            p["question_started"] = time.monotonic()
             await send_current_question(application, uid, p)
 
             remaining = active_exam["deadline"] - time.monotonic()
@@ -647,11 +697,14 @@ async def run_student(application, uid, exam_id):
             p["score"] += is_correct
 
             con = db()
+            question_seconds = max(
+                0.0, time.monotonic() - p.get("question_started", p["started"])
+            )
             con.execute("""
                 INSERT OR IGNORE INTO exam_answers
-                (exam_id,user_id,question_id,selected_original,is_correct)
-                VALUES(?,?,?,?,?)
-            """, (exam_id, uid, qid, original_index, is_correct))
+                (exam_id,user_id,question_id,selected_original,is_correct,time_taken_seconds)
+                VALUES(?,?,?,?,?,?)
+            """, (exam_id, uid, qid, original_index, is_correct, question_seconds))
             con.execute("""
                 UPDATE results SET score=?,attempted=?
                 WHERE exam_id=? AND user_id=?
@@ -668,27 +721,25 @@ async def run_student(application, uid, exam_id):
 
             p["index"] += 1
 
-        # If all questions are answered, allow submission only after 3 minutes.
+        # All answers are complete: wait for the student's explicit submit action.
         if p["index"] >= count and active_exam and active_exam["id"] == exam_id and active_exam["active"]:
             await application.bot.send_message(
                 uid,
-                "✅ सर्व प्रश्नांची उत्तरे नोंदवली आहेत.\n"
-                "टेस्ट सबमिट करण्यासाठी खालील बटण दाबा.\n"
-                "टीप: परीक्षा सुरू झाल्यापासून किमान 3 मिनिटे पूर्ण झाल्यानंतरच सबमिशन स्वीकारले जाईल.",
+                "✅ सर्व प्रश्नांची उत्तरे पूर्ण झाली आहेत.\\n"
+                "आता खालील सबमिट बटण दाबून टेस्ट जमा करा.",
                 reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("📩 टेस्ट सबमिट करा", callback_data=f"submit:{uid}")
+                    InlineKeyboardButton("📨 टेस्ट सबमिट करा", callback_data=f"submit:{uid}")
                 ]])
             )
+            remaining = max(0, active_exam["deadline"] - time.monotonic())
             p["event"].clear()
-            remaining = active_exam["deadline"] - time.monotonic()
-            
             try:
-                await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
+                await asyncio.wait_for(p["event"].wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 pass
 
         elapsed = max(0.0, time.monotonic() - p["started"])
-        completed = int(p["submitted"] and p["index"] >= count)
+        completed = int(p["submitted"])
         con = db()
         con.execute("""
             UPDATE results
@@ -698,50 +749,83 @@ async def run_student(application, uid, exam_id):
         con.commit()
         con.close()
 
-        status = "टेस्ट सबमिट झाली" if completed else "वेळ संपली / टेस्ट अपूर्ण"
-        await application.bot.send_message(
-            uid,
-            f"🏁 {status}!\n\n"
-            f"गुण: {p['score']}/{count}\n"
-            f"उत्तर दिले: {p['attempted']}\n"
-            f"अनुत्तरित: {count-p['attempted']}\n"
-            f"लागलेला वेळ: {int(elapsed//60)} मिनिटे {int(elapsed%60)} सेकंद"
-        )
-
-        # Detailed answer review: correct answer and optional explanation.
-        con = db()
-        for number, item in enumerate(p["questions"], 1):
-            qid, question, a, b, c, d, correct = item
-            answer_row = con.execute(
-                "SELECT selected_original FROM exam_answers WHERE exam_id=? AND user_id=? AND question_id=?",
-                (exam_id, uid, qid)
-            ).fetchone()
-            explanation_row = con.execute(
-                "SELECT explanation FROM questions WHERE id=?", (qid,)
-            ).fetchone()
-            option_values = [a, b, c, d]
-            correct_text = option_values[correct]
-            if answer_row is None:
-                chosen_text = "उत्तर दिले नाही"
-                mark = "⚪"
-            else:
-                chosen = answer_row[0]
-                chosen_text = f"{chr(65 + chosen)}. {option_values[chosen]}"
-                mark = "✅" if chosen == correct else "❌"
-            explanation = (explanation_row[0] or "").strip() if explanation_row else ""
-            review = (
-                f"{mark} प्रश्न {number}: {question}\n"
-                f"तुमचे उत्तर: {chosen_text}\n"
-                f"योग्य उत्तर: {chr(65 + correct)}. {correct_text}"
+        if completed:
+            # Send the student's personal result independently after five minutes.
+            asyncio.create_task(
+                send_delayed_result(
+                    application, uid, exam_id, count,
+                    p["score"], p["attempted"], elapsed
+                )
             )
-            if explanation:
-                review += f"\n📝 स्पष्टीकरण: {explanation}"
-            await application.bot.send_message(uid, review)
-        con.close()
+        else:
+            await application.bot.send_message(
+                uid,
+                "⏰ टेस्टची वेळ संपली / टेस्ट अपूर्ण राहिली.\\n"
+                f"गुण: {p['score']}/{count}\\n"
+                f"उत्तर दिले: {p['attempted']}\\n"
+                f"अनुत्तरित: {count-p['attempted']}"
+            )
+
     except Exception:
         log.exception("Student quiz failed: %s", uid)
     finally:
         student_tasks.pop(uid, None)
+
+
+async def send_delayed_result(application, uid, exam_id, count, score, attempted, elapsed):
+    """Send the personal score and answer review five minutes after submission."""
+    await asyncio.sleep(300)
+
+    try:
+        await application.bot.send_message(
+            uid,
+            "🏁 तुमचा टेस्ट रिझल्ट तयार आहे!\\n\\n"
+            f"गुण: {score}/{count}\\n"
+            f"बरोबर उत्तरे: {score}\\n"
+            f"चुकीची उत्तरे: {attempted-score}\\n"
+            f"अनुत्तरित: {count-attempted}\\n"
+            f"लागलेला वेळ: {int(elapsed//60)} मिनिटे {int(elapsed%60)} सेकंद"
+        )
+
+        con = db()
+        review_rows = con.execute("""
+            SELECT q.question, q.a, q.b, q.c, q.d, q.correct,
+                   COALESCE(q.explanation, ''),
+                   ea.selected_original, ea.is_correct
+            FROM exam_questions eq
+            JOIN questions q ON q.id = eq.question_id
+            LEFT JOIN exam_answers ea
+              ON ea.exam_id = eq.exam_id
+             AND ea.question_id = q.id
+             AND ea.user_id = ?
+            WHERE eq.exam_id = ?
+            ORDER BY eq.position
+        """, (uid, exam_id)).fetchall()
+        con.close()
+
+        for number, row in enumerate(review_rows, 1):
+            question, a, b, c, d, correct, explanation, selected, is_correct = row
+            options = [a, b, c, d]
+            correct_text = options[correct]
+            if selected is None:
+                result_text = "उत्तर दिले नाही"
+            elif is_correct:
+                result_text = "✅ तुमचे उत्तर बरोबर"
+            else:
+                result_text = "❌ तुमचे उत्तर चूक"
+
+            review_text = (
+                f"📖 प्रश्न {number}: {question}\\n\\n"
+                f"A. {a}\\nB. {b}\\nC. {c}\\nD. {d}\\n\\n"
+                f"{result_text}\\n"
+                f"योग्य उत्तर: {chr(65 + correct)}. {correct_text}"
+            )
+            if explanation.strip():
+                review_text += f"\\n\\nस्पष्टीकरण: {explanation}"
+            await application.bot.send_message(uid, review_text)
+
+    except Exception:
+        log.exception("Delayed result delivery failed for user %s", uid)
 
 
 async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -801,8 +885,9 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     elapsed = time.monotonic() - p["started"]
-    if elapsed < 180:
-        left = int(180 - elapsed)
+    minimum_seconds = active_exam["min_submit_minutes"] * 60
+    if elapsed < minimum_seconds:
+        left = int(minimum_seconds - elapsed)
         await q.answer(
             f"सबमिट करण्यासाठी अजून {left} सेकंद थांबा.",
             show_alert=True
@@ -874,6 +959,85 @@ async def show_results(q):
         await q.message.reply_text(output[i:i+3500])
 
 
+async def show_dashboard(q):
+    con = db()
+    latest = con.execute(
+        "SELECT exam_id,question_count,total_minutes,status,started_at "
+        "FROM exams ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    await q.answer()
+    if not latest:
+        con.close()
+        await q.message.reply_text("अजून कोणतीही परीक्षा घेतलेली नाही.")
+        return
+
+    exam_id, total_questions, total_minutes, status, started_at = latest
+    total_joined, submitted, incomplete = con.execute("""
+        SELECT COUNT(*),
+               COALESCE(SUM(CASE WHEN completed=1 THEN 1 ELSE 0 END),0),
+               COALESCE(SUM(CASE WHEN completed=0 THEN 1 ELSE 0 END),0)
+        FROM results WHERE exam_id=?
+    """, (exam_id,)).fetchone()
+
+    summary = (
+        "📊 MPSC Chaha Pani – टेस्ट डॅशबोर्ड\n\n"
+        f"परीक्षेची स्थिती: {status}\n"
+        f"एकूण प्रश्न: {total_questions}\n"
+        f"एकूण वेळ: {total_minutes} मिनिटे\n"
+        f"एकूण सहभागी विद्यार्थी: {total_joined}\n"
+        f"टेस्ट सबमिट केले: {submitted}\n"
+        f"अपूर्ण / वेळेत न सबमिट: {incomplete}\n"
+        "रँकिंग: सर्वाधिक बरोबर उत्तरे प्रथम; गुण समान असल्यास कमी वेळेला प्राधान्य.\n"
+        "ही रँकिंग फक्त Admin Dashboard मध्ये दिसेल.\n"
+    )
+    await q.message.reply_text(summary)
+
+    students = con.execute("""
+        SELECT user_id,name,score,attempted,elapsed_seconds,completed
+        FROM results WHERE exam_id=?
+        ORDER BY score DESC,
+                 CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END,
+                 name COLLATE NOCASE
+    """, (exam_id,)).fetchall()
+
+    for rank, (user_id, name, score, attempted, elapsed, completed) in enumerate(students, 1):
+        elapsed_text = "नोंद नाही" if elapsed is None else (
+            f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
+        )
+        status_text = "सबमिट" if completed else "अपूर्ण"
+        lines = [
+            f"🏅 रँक: {rank} — {name}",
+            f"बरोबर उत्तरे / गुण: {score}/{total_questions} | सोडवले: {attempted}/{total_questions}",
+            f"एकूण वेळ: {elapsed_text} | स्थिती: {status_text}",
+        ]
+        answers = con.execute("""
+            SELECT eq.position, q.question, q.a, q.b, q.c, q.d, q.correct,
+                   ea.selected_original, ea.is_correct, ea.time_taken_seconds
+            FROM exam_questions eq
+            JOIN questions q ON q.id=eq.question_id
+            LEFT JOIN exam_answers ea
+              ON ea.exam_id=eq.exam_id AND ea.question_id=q.id AND ea.user_id=?
+            WHERE eq.exam_id=?
+            ORDER BY eq.position
+        """, (user_id, exam_id)).fetchall()
+
+        for pos, question, a, b, c, d, correct, selected, is_correct, seconds in answers:
+            opts = [a, b, c, d]
+            if selected is None:
+                answer_text = "उत्तर नाही"
+            else:
+                answer_text = f"{chr(65+selected)} ({'बरोबर' if is_correct else 'चूक'})"
+            correct_text = f"{chr(65+correct)}"
+            time_text = "—" if seconds is None else f"{seconds:.1f} से."
+            lines.append(
+                f"प्र. {pos+1}: {answer_text}; योग्य: {correct_text}; वेळ: {time_text}"
+            )
+
+        await q.message.reply_text("\n".join(lines))
+
+    con.close()
+
+
 # ---------- CALLBACK ROUTER ----------
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -915,13 +1079,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "settings":
         await show_settings(q)
 
-    elif data in ("set_count", "set_total"):
+    elif data in ("set_count", "set_total", "set_min_submit"):
         context.user_data.clear()
         context.user_data["mode"] = data
 
         prompts = {
             "set_count": "परीक्षेत किती प्रश्न विचारायचे?",
-            "set_total": "एकूण परीक्षा किती मिनिटे चालवायची?"
+            "set_total": "एकूण परीक्षा किती मिनिटे चालवायची?",
+            "set_min_submit": "टेस्ट सबमिट करण्यासाठी किमान किती मिनिटे ठेवायची?\n0 दिल्यास सर्व प्रश्नांची उत्तरे दिल्यावर लगेच सबमिट करता येईल."
         }
 
         await q.answer()
@@ -933,8 +1098,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "stop_exam":
         await stop_exam(q, context.application)
 
+    elif data == "admin_submit_exam":
+        await admin_submit_exam(q, context.application)
+
     elif data == "results":
         await show_results(q)
+
+    elif data == "dashboard":
+        await show_dashboard(q)
 
     elif data.startswith("correct:"):
         await save_question(q, context)
@@ -971,6 +1142,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-  
