@@ -6,7 +6,6 @@ import logging
 import time
 import uuid
 import datetime
-from urllib.parse import quote
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -86,8 +85,7 @@ def init_db():
         question_count INTEGER NOT NULL,
         total_minutes INTEGER NOT NULL,
         status TEXT NOT NULL,
-        paper_id INTEGER,
-        scheduled_start_at TEXT
+        paper_id INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS exam_questions (
@@ -124,8 +122,6 @@ def init_db():
         con.execute("ALTER TABLE papers ADD COLUMN join_window_seconds INTEGER NOT NULL DEFAULT 60")
     if "start_time" not in paper_columns:
         con.execute("ALTER TABLE papers ADD COLUMN start_time TEXT NOT NULL DEFAULT '00:00'")
-    if "exam_date" not in paper_columns:
-        con.execute("ALTER TABLE papers ADD COLUMN exam_date TEXT NOT NULL DEFAULT ''")
 
     result_columns = {row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()}
     if "username" not in result_columns:
@@ -155,8 +151,6 @@ def init_db():
     exam_columns = {row[1] for row in con.execute("PRAGMA table_info(exams)").fetchall()}
     if "paper_id" not in exam_columns:
         con.execute("ALTER TABLE exams ADD COLUMN paper_id INTEGER")
-    if "scheduled_start_at" not in exam_columns:
-        con.execute("ALTER TABLE exams ADD COLUMN scheduled_start_at TEXT")
 
     result_columns = {
         row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()
@@ -209,76 +203,18 @@ def parse_start_time(value):
     raise ValueError("वेळ HH:MM किंवा 11:00 AM स्वरूपात द्या.")
 
 
-def parse_exam_date(value):
-    value = value.strip()
-    try:
-        return datetime.datetime.strptime(value, "%d-%m-%Y").strftime("%d-%m-%Y")
-    except ValueError:
-        raise ValueError("तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
-
-
 def is_admin(uid):
     return uid in ADMIN_IDS
-
-
-def restore_scheduled_exam(exam_id=None):
-    """Rebuild a scheduled/running exam after a Railway process restart."""
-    global active_exam
-    con = db()
-    if exam_id:
-        row = con.execute(
-            "SELECT e.exam_id,e.question_count,e.total_minutes,e.paper_id,e.scheduled_start_at,p.name,p.join_window_seconds "
-            "FROM exams e JOIN papers p ON p.paper_id=e.paper_id "
-            "WHERE e.exam_id=? AND e.status IN ('scheduled','active')", (exam_id,)
-        ).fetchone()
-    else:
-        row = con.execute(
-            "SELECT e.exam_id,e.question_count,e.total_minutes,e.paper_id,e.scheduled_start_at,p.name,p.join_window_seconds "
-            "FROM exams e JOIN papers p ON p.paper_id=e.paper_id "
-            "WHERE e.status IN ('scheduled','active') ORDER BY e.started_at DESC LIMIT 1"
-        ).fetchone()
-    if not row:
-        con.close()
-        return None
-    eid,count,minutes,paper_id,scheduled_text,name,join_secs = row
-    if not scheduled_text:
-        con.close()
-        return None
-    questions = con.execute(
-        "SELECT q.subject,q.id,q.question,q.a,q.b,q.c,q.d,q.correct "
-        "FROM exam_questions eq JOIN questions q ON q.id=eq.question_id "
-        "WHERE eq.exam_id=? ORDER BY eq.position", (eid,)
-    ).fetchall()
-    con.close()
-    scheduled = datetime.datetime.fromisoformat(scheduled_text)
-    now = datetime.datetime.now(scheduled.tzinfo)
-    delay = (scheduled-now).total_seconds()
-    now_mono = time.monotonic()
-    start_mono = now_mono + delay
-    active_exam = {
-        "id":eid,"name":name,"questions":[tuple(r[1:]) for r in questions],
-        "count":count,"minutes":minutes,"started":start_mono,
-        "join_deadline":start_mono+join_secs,
-        "deadline":start_mono+minutes*60,"active":True,
-        "scheduled":delay>0,"start_delay":max(0.0,delay),"paper_id":paper_id
-    }
-    return active_exam
 
 
 # ---------- COMMON ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args and context.args[0].startswith("exam_"):
         requested_exam = context.args[0][5:]
-        if not active_exam or active_exam.get("id") != requested_exam:
-            restore_scheduled_exam(requested_exam)
-            if active_exam and active_exam.get("id") == requested_exam:
-                global monitor_task
-                if monitor_task is None or monitor_task.done():
-                    monitor_task = asyncio.create_task(exam_monitor(context.application, requested_exam))
         if active_exam and active_exam.get("id") == requested_exam and active_exam.get("active"):
             await join_exam(update, context)
             return
-        await update.message.reply_text("ही परीक्षा उपलब्ध नाही. Admin ने परीक्षा शेड्यूल केली आहे का ते तपासा.")
+        await update.message.reply_text("ही परीक्षा सध्या सुरू नाही किंवा लिंकची मुदत संपली आहे.")
         return
     await update.message.reply_text(
         "🙏 MPSC Chaha Pani Quiz Bot\n\n"
@@ -493,20 +429,13 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper_edit_modes = {
         "paper_edit_name": "name",
         "paper_edit_start": "start_time",
-        "paper_edit_date": "exam_date",
         "paper_edit_minutes": "total_minutes",
         "paper_edit_join": "join_window_seconds"
     }
     if mode in paper_edit_modes:
         paper_id = context.user_data.get("paper_id")
         key = paper_edit_modes[mode]
-        if key == "exam_date":
-            try:
-                value = parse_exam_date(text_value)
-            except ValueError:
-                await update.message.reply_text("तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
-                return
-        elif key == "start_time":
+        if key == "start_time":
             try:
                 value = parse_start_time(text_value)
             except ValueError:
@@ -637,20 +566,8 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("0 किंवा त्यापेक्षा मोठे सेकंद द्या.")
             return
         context.user_data["paper_data"]["join_window_seconds"] = join_secs
-        context.user_data["mode"] = "paper_library_date"
-        await update.message.reply_text("परीक्षेची तारीख द्या (DD-MM-YYYY). उदा. 31-12-2026")
-        return
-
-    if mode == "paper_library_date":
-        try:
-            exam_date = parse_exam_date(text_value)
-        except ValueError:
-            await update.message.reply_text("❌ तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
-            return
-        context.user_data["paper_data"]["exam_date"] = exam_date
         context.user_data["mode"] = "paper_library_start"
-        await update.message.reply_text("त्या दिवशीचा Start Time द्या (उदा. 11:00 AM किंवा 23:00).")
-        return
+        await update.message.reply_text("प्रश्नपत्रिकेचा Start Time द्या (उदा. 11:00 AM किंवा 23:00).")
         return
 
     if mode == "paper_library_start":
@@ -676,7 +593,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             con.close()
             await update.message.reply_text("❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) + "\nप्रश्न वाढवा किंवा संख्या कमी करा.")
             return
-        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time) VALUES(?,?,?,?,?,?)", (data["name"], data["exam_date"], total, data["total_minutes"], join_secs, start_time))
+        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time) VALUES(?,?,?,?,?,?)", (data["name"], "", total, data["total_minutes"], join_secs, start_time))
         paper_id = cur.lastrowid
         random.shuffle(selected)
         for pos, (_, qid) in enumerate(selected):
@@ -857,10 +774,10 @@ async def start_exam(q, context):
         await q.answer("प्रश्नपत्रिका निवडा.", show_alert=True)
         return
     con = db()
-    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time,exam_date FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
     if not paper:
         con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
-    name, count, minutes, join_secs, start_time, exam_date = paper
+    name, count, minutes, join_secs, start_time = paper
     # Keep subjects in contiguous blocks, but shuffle question order inside each subject.
     subject_rows = con.execute(
         "SELECT q.subject,q.id,q.question,q.a,q.b,q.c,q.d,q.correct "
@@ -880,36 +797,29 @@ async def start_exam(q, context):
     ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     now = datetime.datetime.now(ist)
     hh, mm = map(int, start_time.split(":"))
-    # Use the selected local time for today. Do not silently roll a missed
-    # start time into tomorrow: once its join window has passed, entry must
-    # be rejected as expired rather than reported as "not started".
-    try:
-        scheduled_date = datetime.datetime.strptime(exam_date, "%d-%m-%Y").date()
-    except (ValueError, TypeError):
-        await q.answer("प्रश्नपत्रिकेची तारीख DD-MM-YYYY मध्ये सेट करा.", show_alert=True)
-        return
-    scheduled = datetime.datetime.combine(
-        scheduled_date,
-        datetime.time(hour=hh, minute=mm),
-        tzinfo=ist
-    )
+    scheduled = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if scheduled <= now:
+        scheduled += datetime.timedelta(days=1)
     delay = (scheduled - now).total_seconds()
     exam_id = uuid.uuid4().hex
     con = db()
-    con.execute("INSERT INTO exams(exam_id,question_count,total_minutes,status,paper_id,scheduled_start_at) VALUES(?,?,?,?,?,?)", (exam_id,count,minutes,"scheduled",paper_id,scheduled.isoformat()))
+    con.execute("INSERT INTO exams(exam_id,question_count,total_minutes,status,paper_id) VALUES(?,?,?,?,?)", (exam_id,count,minutes,"scheduled",paper_id))
     for pos,row in enumerate(questions):
         con.execute("INSERT INTO exam_questions(exam_id,position,question_id) VALUES(?,?,?)",(exam_id,pos,row[0]))
     con.commit(); con.close()
     now_mono = time.monotonic()
-    active_exam = {"id":exam_id,"name":name,"questions":questions,"count":count,"minutes":minutes,"started":now_mono+delay,"join_deadline":now_mono+delay+join_secs,"deadline":now_mono+delay+minutes*60,"active":True,"scheduled":True,"start_delay":delay,"paper_id":paper_id}
+    active_exam = {"id":exam_id,"name":name,"questions":questions,"count":count,"minutes":minutes,"started":now_mono+delay,"join_deadline":now_mono+delay+join_secs,"deadline":now_mono+delay+minutes*60,"active":True,"scheduled":True,"start_delay":delay}
     participants = {}; student_tasks = {}
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start=exam_{exam_id}"
     await q.answer()
-    # Admin gets scheduling confirmation only. A separate share action below
-    # sends a forwardable student message containing only the Start Test button.
+    start_button = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]])
     await q.message.reply_text(
-        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nविद्यार्थ्यांना पाठवण्यासाठी 'टेस्ट शेअर करा' बटण वापरा.")
+        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nविद्यार्थ्यांना खालील बटण द्या:",
+        reply_markup=start_button, protect_content=True)
+    if CHANNEL_ID:
+        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nपरीक्षेत सहभागी होण्यासाठी खालील बटण दाबा:", reply_markup=start_button, protect_content=True)
+        except Exception: log.exception("Channel announcement failed")
     monitor_task = asyncio.create_task(exam_monitor(context.application, exam_id))
 
 
@@ -1066,7 +976,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
-    await update.message.reply_text("💐 ALL THE BEST! 💐\n\nतुमची परीक्षा सुरू होत आहे. शांतपणे प्रश्न सोडवा आणि प्रत्येक प्रश्न काळजीपूर्वक वाचा.\n\n💐 MPSC Chaha Pani कडून हार्दिक शुभेच्छा!")
+    await update.message.reply_text("✅ परीक्षा सुरू होत आहे. शुभेच्छा!")
 
 
 async def send_current_question(application, uid, p):
@@ -1436,11 +1346,9 @@ async def show_paper_list(q):
     for pid,name,start_time,count,minutes,join_secs,added in rows:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✏️ प्रश्नपत्रिकेचे नाव", callback_data=f"paperfield:name:{pid}")],
-            [InlineKeyboardButton("📅 तारीख", callback_data=f"paperfield:date:{pid}"), InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}")],
-            [InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
+            [InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}"), InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
             [InlineKeyboardButton("🚪 Join Window", callback_data=f"paperfield:join:{pid}")],
-            [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")],
-            [InlineKeyboardButton("📤 टेस्ट शेअर करा", callback_data=f"papershare:{pid}")]
+            [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")]
         ])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nप्रश्नसंख्या: {count}\n"
@@ -1513,7 +1421,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("paperfield:"):
         _, field, paper_id = data.split(":")
         modes = {"name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
-                 "date": ("paper_edit_date", "नवीन तारीख DD-MM-YYYY स्वरूपात द्या (उदा. 31-12-2026):"),
                  "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
                  "minutes": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
                  "join": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
@@ -1530,67 +1437,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "paper_start":
         await paper_buttons(q, "paperstart")
-
-    elif data.startswith("papershare:"):
-        paper_id = int(data.split(":")[1])
-        # Admin may share at any time. If this paper has not yet been scheduled,
-        # create its scheduled exam now using the saved Start Time, duration and
-        # Join Window. The student deep link is then valid immediately, but the
-        # join handler still enforces the scheduled start and join deadline.
-        exam_found = False
-        if active_exam and active_exam.get("active") and active_exam.get("paper_id") == paper_id:
-            exam_found = True
-        if not exam_found:
-            con = db()
-            exam_row = con.execute(
-                "SELECT exam_id FROM exams WHERE paper_id=? AND status IN ('scheduled','active') ORDER BY rowid DESC LIMIT 1",
-                (paper_id,)
-            ).fetchone()
-            con.close()
-            if exam_row:
-                restored = restore_scheduled_exam(exam_row[0])
-                exam_found = bool(restored and restored.get("paper_id") == paper_id)
-                if exam_found:
-                    global monitor_task
-                    if monitor_task is None or monitor_task.done():
-                        monitor_task = asyncio.create_task(
-                            exam_monitor(context.application, active_exam["id"])
-                        )
-        if not exam_found:
-            # Reuse the normal scheduling routine so question selection,
-            # shuffle, timing and database records remain consistent.
-            context.user_data["selected_paper_id"] = paper_id
-            await start_exam(q, context)
-            exam_found = bool(active_exam and active_exam.get("active") and active_exam.get("paper_id") == paper_id)
-        else:
-            await q.answer()
-        if not exam_found:
-            return
-        me = await context.bot.get_me()
-        link = f"https://t.me/{me.username}?start=exam_{active_exam['id']}"
-        student_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]
-        ])
-        # Forwardable student notice: keep the deep link only inside the button.
-        paper_info = db()
-        paper_row = paper_info.execute(
-            "SELECT start_time,total_minutes,join_window_seconds FROM papers WHERE paper_id=?",
-            (paper_id,)
-        ).fetchone()
-        paper_info.close()
-        start_time, minutes, join_secs = paper_row if paper_row else ("निर्धारित", active_exam.get("minutes", 0), 0)
-        share_text = (
-            f"📄 {active_exam['name']}\n"
-            f"🕚 Start Time: {start_time}\n"
-            f"⏱️ वेळ: {minutes} मिनिटे\n"
-            f"🚪 Join Window: {join_secs} सेकंद\n\n"
-            f"खालील बटण दाबून टेस्ट सुरू करा. 👇"
-        )
-        await q.message.reply_text(
-            share_text,
-            reply_markup=student_markup,
-            protect_content=False
-        )
 
     elif data.startswith("paperstart:"):
         context.user_data["selected_paper_id"] = int(data.split(":")[1])
