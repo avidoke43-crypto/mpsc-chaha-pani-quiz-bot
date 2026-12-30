@@ -199,6 +199,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_admin(update.effective_user.id):
+        context.user_data.clear()
+        await update.message.reply_text("चालू प्रश्न जोडण्याची प्रक्रिया रद्द केली.")
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "विद्यार्थी: /start, /join\n"
@@ -281,6 +287,62 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text_value = update.message.text.strip()
+
+    if mode == "bulk_question":
+        import re
+        lines = [line.strip() for line in text_value.splitlines() if line.strip()]
+        if len(lines) < 5:
+            await update.message.reply_text(
+                "❌ फॉरमॅट चुकीचा आहे. प्रश्न आणि चार पर्याय वेगवेगळ्या ओळींमध्ये पाठवा.\n\n"
+                "उदाहरण:\nप्रश्न लिहा?\n\n1) पहिला पर्याय\n2) दुसरा पर्याय\n3) तिसरा पर्याय\n4) चौथा पर्याय ✅"
+            )
+            return
+        question = lines[0]
+        option_lines = lines[1:]
+        parsed = []
+        correct = None
+        pattern = re.compile(r"^\s*([1-4१-४])\s*[.)、:-]?\s*(.*?)\s*$")
+        digits = {"१": "1", "२": "2", "३": "3", "४": "4"}
+        for line in option_lines:
+            marked = "✅" in line or "✔" in line or "✓" in line
+            clean = line.replace("✅", "").replace("✔", "").replace("✓", "").strip()
+            match = pattern.match(clean)
+            if not match:
+                await update.message.reply_text("❌ प्रत्येक पर्याय 1), 2), 3), 4) अशा क्रमांकाने सुरू करा.")
+                return
+            number = digits.get(match.group(1), match.group(1))
+            parsed.append((int(number), match.group(2).strip()))
+            if marked:
+                if correct is not None:
+                    await update.message.reply_text("❌ फक्त एका बरोबर उत्तरासमोर ✅ लावा.")
+                    return
+                correct = int(number) - 1
+        if len(parsed) != 4 or sorted(n for n, _ in parsed) != [1, 2, 3, 4]:
+            await update.message.reply_text("❌ 1), 2), 3), 4) असे चारही पर्याय द्या.")
+            return
+        if any(not value for _, value in parsed):
+            await update.message.reply_text("❌ पर्याय रिकामा ठेवू नका.")
+            return
+        if correct is None:
+            await update.message.reply_text("❌ बरोबर उत्तराच्या पर्यायाच्या शेवटी ✅ लावा.")
+            return
+        options = [dict(parsed)[i] for i in range(1, 5)]
+        con = db()
+        cur = con.execute(
+            "INSERT INTO questions(question,a,b,c,d,correct,explanation,subject) VALUES(?,?,?,?,?,?,?,?)",
+            (question, *options, correct, "", context.user_data.get("subject", "सामान्य"))
+        )
+        qid = cur.lastrowid
+        paper_id = context.user_data.get("paper_id")
+        if paper_id:
+            pos = con.execute("SELECT COALESCE(MAX(position),-1)+1 FROM paper_questions WHERE paper_id=?", (paper_id,)).fetchone()[0]
+            con.execute("INSERT OR IGNORE INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)", (paper_id, qid, pos))
+        con.commit(); con.close()
+        await update.message.reply_text(
+            f"✅ प्रश्न सेव्ह झाला! (ID: {qid})\nविषय: {context.user_data.get('subject', 'सामान्य')}\n\n"
+            "पुढचा प्रश्न याच फॉरमॅटमध्ये पाठवा. प्रश्न जोडणे थांबवण्यासाठी /cancel पाठवा."
+        )
+        return
 
     if mode == "explanation":
         data = context.user_data.get("data", {})
@@ -367,50 +429,86 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("✅ प्रश्नपत्रिकेची सर्व माहिती अपडेट झाली.")
         return
 
-    paper_modes = {
-        "paper_name": ("name", "प्रश्नपत्रिकेचे नाव"),
-        "paper_date": ("exam_date", "तारीख (YYYY-MM-DD)"),
-        "paper_count": ("question_count", "या पेपरमधील प्रश्नसंख्या"),
-        "paper_minutes": ("total_minutes", "या पेपरचा एकूण वेळ (मिनिटे)")
-    }
-    if mode in paper_modes:
-        key, label = paper_modes[mode]
-        if mode == "paper_count" or mode == "paper_minutes":
-            try:
-                value = int(text_value)
-                if value < 1:
-                    raise ValueError
-            except ValueError:
-                await update.message.reply_text("कृपया 1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
-                return
-            context.user_data.setdefault("paper_data", {})[key] = value
-        elif mode == "paper_date":
-            import datetime
-            try:
-                datetime.date.fromisoformat(text_value)
-            except ValueError:
-                await update.message.reply_text("तारीख YYYY-MM-DD या स्वरूपात द्या. उदाहरण: 2027-01-15")
-                return
-            context.user_data.setdefault("paper_data", {})[key] = text_value
-        else:
-            context.user_data.setdefault("paper_data", {})[key] = text_value
-        next_mode = {"paper_name":"paper_date", "paper_date":"paper_count", "paper_count":"paper_minutes"}.get(mode)
-        if next_mode:
-            context.user_data["mode"] = next_mode
-            prompts = {"paper_date":"पेपरची तारीख YYYY-MM-DD मध्ये द्या:", "paper_count":"या पेपरमध्ये किती प्रश्न असतील?", "paper_minutes":"परीक्षेचा एकूण वेळ किती मिनिटे?"}
-            await update.message.reply_text(prompts[next_mode])
-        else:
-            data = context.user_data["paper_data"]
-            con = db()
-            cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes) VALUES(?,?,?,?)", (data["name"], data["exam_date"], data["question_count"], data["total_minutes"]))
-            paper_id = cur.lastrowid
-            con.commit(); con.close()
-            context.user_data.clear()
+    if mode == "paper_name":
+        if not text_value:
+            await update.message.reply_text("प्रश्नपत्रिकेचे नाव रिकामे ठेवू नका.")
+            return
+        context.user_data.setdefault("paper_data", {})["name"] = text_value
+        context.user_data["paper_data"]["exam_date"] = ""
+        context.user_data["paper_data"]["total_minutes"] = int(get_setting("total_minutes"))
+        context.user_data["mode"] = "paper_library_count"
+        context.user_data["current_subject"] = SUBJECTS[0]
+        context.user_data["paper_subject_counts"] = {}
+        await update.message.reply_text(
+            f"📚 प्रश्नपत्रिकेची विषयवार निवड सुरू.\n{SUBJECTS[0]} मधून किती प्रश्न घ्यायचे? आकडा लिहा.\n"
+            "प्रश्न लायब्ररीतून आपोआप निवडले जातील. 0 लिहिल्यास त्या विषयातून प्रश्न येणार नाहीत."
+        )
+        return
+
+    if mode == "paper_library_count":
+        try:
+            value = int(text_value)
+            if value < 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("0 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
+            return
+        subject = context.user_data["current_subject"]
+        context.user_data.setdefault("paper_subject_counts", {})[subject] = value
+        idx = SUBJECTS.index(subject) + 1
+        if idx < len(SUBJECTS):
+            nxt = SUBJECTS[idx]
+            context.user_data["current_subject"] = nxt
+            await update.message.reply_text(f"{nxt} मधून किती प्रश्न घ्यायचे? आकडा लिहा:")
+            return
+
+        counts = context.user_data.get("paper_subject_counts", {})
+        total = sum(counts.values())
+        if total < 1:
+            await update.message.reply_text("किमान एका विषयातून 1 प्रश्न निवडा.")
+            return
+        con = db()
+        selected = []
+        shortages = []
+        for subj, amount in counts.items():
+            if amount:
+                rows = con.execute(
+                    "SELECT id FROM questions WHERE subject=? AND used=0 ORDER BY RANDOM() LIMIT ?",
+                    (subj, amount)
+                ).fetchall()
+                if len(rows) < amount:
+                    shortages.append(f"{subj}: मागितले {amount}, उपलब्ध {len(rows)}")
+                selected.extend((subj, row[0]) for row in rows)
+        if shortages:
+            con.close()
             await update.message.reply_text(
-                f"✅ प्रश्नपत्रिका सेव्ह झाली.\nID: {paper_id}\nनाव: {data['name']}\n"
-                f"तारीख: {data['exam_date']}\nप्रश्न: {data['question_count']}\n"
-                f"वेळ: {data['total_minutes']} मिनिटे\n\nआता 'प्रश्नपत्रिकेत प्रश्न जोडा' बटण वापरा."
+                "❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) +
+                "\nप्रश्न वाढवा किंवा त्या विषयाची संख्या कमी करा. ही प्रश्नपत्रिका अजून सेव्ह केलेली नाही."
             )
+            return
+        data = context.user_data["paper_data"]
+        cur = con.execute(
+            "INSERT INTO papers(name,exam_date,question_count,total_minutes) VALUES(?,?,?,?)",
+            (data["name"], data["exam_date"], total, data["total_minutes"])
+        )
+        paper_id = cur.lastrowid
+        random.shuffle(selected)
+        for pos, (_, qid) in enumerate(selected):
+            con.execute(
+                "INSERT INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)",
+                (paper_id, qid, pos)
+            )
+            # Reserve the selected library question so it cannot be reused in another paper/exam.
+            con.execute("UPDATE questions SET used=1 WHERE id=?", (qid,))
+        con.commit()
+        con.close()
+        summary = "\n".join(f"{subj}: {amount}" for subj, amount in counts.items() if amount)
+        context.user_data.clear()
+        await update.message.reply_text(
+            f"✅ प्रश्नपत्रिका लायब्ररीतून तयार झाली!\nID: {paper_id}\nनाव: {data['name']}\n"
+            f"एकूण प्रश्न: {total}\nपरीक्षेचा डीफॉल्ट वेळ: {data['total_minutes']} मिनिटे\n\n"
+            f"विषयनिहाय निवड:\n{summary}\n\nप्रश्न आपोआप या पेपरमध्ये जोडले आहेत."
+        )
         return
 
     if mode == "subject_exam_count":
@@ -873,7 +971,7 @@ async def send_current_question(application, uid, p):
     p["options"] = options
     keyboard = [[
         InlineKeyboardButton(
-            f"{chr(65+i)}. {value}",
+            f"{value}",
             callback_data=f"ans:{uid}:{p['index']}:{i}"
         )
     ] for i, (value, _) in enumerate(options)]
@@ -1316,7 +1414,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "subject_add":
         await q.answer(); await q.message.reply_text("प्रश्न कोणत्या विषयाचा?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(x,callback_data="addsubject:"+str(i))] for i,x in enumerate(SUBJECTS)]))
     elif data.startswith("addsubject:"):
-        subject=SUBJECTS[int(data.split(":")[1])]; context.user_data.clear(); context.user_data.update({"mode":"add","stage":0,"data":{},"subject":subject}); await q.answer(); await q.message.reply_text(f"{subject} विषय निवडला. प्रश्न लिहा:")
+        subject=SUBJECTS[int(data.split(":")[1])]; context.user_data.clear(); context.user_data.update({"mode":"bulk_question","subject":subject}); await q.answer(); await q.message.reply_text(f"{subject} विषय निवडला. खालील फॉरमॅटमध्ये पूर्ण प्रश्न एकाच मेसेजमध्ये पाठवा:\n\nप्रश्न लिहा?\n\n1) पहिला पर्याय\n2) दुसरा पर्याय\n3) तिसरा पर्याय\n4) चौथा पर्याय ✅\n\nबरोबर पर्यायाच्या शेवटी ✅ लावा. पुढील प्रश्नही असाच पाठवा. थांबण्यासाठी /cancel.")
     elif data == "subject_stats":
         con=db(); rows=con.execute("SELECT subject,COUNT(*),SUM(CASE WHEN used=0 THEN 1 ELSE 0 END),SUM(CASE WHEN used=1 THEN 1 ELSE 0 END) FROM questions GROUP BY subject ORDER BY subject").fetchall(); con.close(); await q.answer(); await q.message.reply_text("📊 विषयवार प्रश्न\n"+"\n".join(f"{a}: एकूण {b}, उपलब्ध {c or 0}, वापरलेले {d or 0}" for a,b,c,d in rows) if rows else "अजून प्रश्न नाहीत.")
     elif data == "subject_exam_start":
@@ -1347,8 +1445,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("पेपर सापडला नाही.", show_alert=True); return
         if row[2] >= row[1]:
             await q.answer("या पेपरमध्ये सर्व प्रश्न जोडले आहेत.", show_alert=True); return
-        context.user_data.clear(); context.user_data.update({"mode":"add", "stage":0, "data":{}, "paper_id":paper_id})
-        await q.answer(); await q.message.reply_text(f"'{row[0]}' मध्ये प्रश्न जोडा. प्रश्न लिहा:")
+        context.user_data.clear(); context.user_data.update({"mode":"bulk_question", "paper_id":paper_id})
+        await q.answer(); await q.message.reply_text(f"'{row[0]}' मध्ये प्रश्न जोडा. पूर्ण प्रश्न एकाच मेसेजमध्ये या फॉरमॅटमध्ये पाठवा:\n\nप्रश्न लिहा?\n\n1) पहिला पर्याय\n2) दुसरा पर्याय\n3) तिसरा पर्याय\n4) चौथा पर्याय ✅\n\nबरोबर पर्यायाच्या शेवटी ✅ लावा. थांबण्यासाठी /cancel.")
 
     elif data == "paper_list":
         await show_paper_list(q)
@@ -1447,6 +1545,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     for command in ("newpaper", "addquestion", "papers", "startexam", "stopexam", "results", "dashboard", "settings"):
         app.add_handler(CommandHandler(command, admin_cmd))
     app.add_handler(CommandHandler("join", join_exam))
