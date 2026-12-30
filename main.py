@@ -809,18 +809,15 @@ async def start_exam(q, context):
         con.execute("INSERT INTO exam_questions(exam_id,position,question_id) VALUES(?,?,?)",(exam_id,pos,row[0]))
     con.commit(); con.close()
     now_mono = time.monotonic()
-    active_exam = {"id":exam_id,"name":name,"questions":questions,"count":count,"minutes":minutes,"started":now_mono+delay,"join_deadline":now_mono+delay+join_secs,"deadline":now_mono+delay+minutes*60,"active":True,"scheduled":True,"start_delay":delay}
+    active_exam = {"id":exam_id,"name":name,"questions":questions,"count":count,"minutes":minutes,"started":now_mono+delay,"join_deadline":now_mono+delay+join_secs,"deadline":now_mono+delay+minutes*60,"active":True,"scheduled":True,"start_delay":delay,"paper_id":paper_id}
     participants = {}; student_tasks = {}
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start=exam_{exam_id}"
     await q.answer()
-    start_button = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]])
+    # Admin gets scheduling confirmation only. A separate share action below
+    # sends a forwardable student message containing only the Start Test button.
     await q.message.reply_text(
-        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nविद्यार्थ्यांना खालील बटण द्या:",
-        reply_markup=start_button, protect_content=True)
-    if CHANNEL_ID:
-        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nपरीक्षेत सहभागी होण्यासाठी खालील बटण दाबा:", reply_markup=start_button, protect_content=True)
-        except Exception: log.exception("Channel announcement failed")
+        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nविद्यार्थ्यांना पाठवण्यासाठी 'टेस्ट शेअर करा' बटण वापरा.")
     monitor_task = asyncio.create_task(exam_monitor(context.application, exam_id))
 
 
@@ -977,7 +974,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
-    await update.message.reply_text("✅ परीक्षा सुरू होत आहे. शुभेच्छा!")
+    await update.message.reply_text("💐 ALL THE BEST! 💐\n\nतुमची परीक्षा सुरू होत आहे. शांतपणे प्रश्न सोडवा आणि प्रत्येक प्रश्न काळजीपूर्वक वाचा.\n\n💐 MPSC Chaha Pani कडून हार्दिक शुभेच्छा!")
 
 
 async def send_current_question(application, uid, p):
@@ -1442,34 +1439,20 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("papershare:"):
         paper_id = int(data.split(":")[1])
-        con = db()
-        row = con.execute(
-            "SELECT name,start_time,total_minutes,join_window_seconds FROM papers WHERE paper_id=?",
-            (paper_id,)
-        ).fetchone()
-        con.close()
         await q.answer()
-        if not row:
-            await q.message.reply_text("प्रश्नपत्रिका सापडली नाही.")
+        # The share message must point to the actual scheduled exam ID, not the
+        # paper database ID. Students receive only one button: Start Test.
+        if not active_exam or not active_exam.get("active") or active_exam.get("paper_id") != paper_id:
+            await q.message.reply_text("आधी या प्रश्नपत्रिकेची परीक्षा शेड्यूल करा. त्यानंतर पुन्हा 'टेस्ट शेअर करा' दाबा.")
             return
-        name, start_time, minutes, join_secs = row
         me = await context.bot.get_me()
-        link = f"https://t.me/{me.username}?start=exam_paper_{paper_id}"
-        share_text = (
-            f"📄 {name}\n"
-            f"🕚 Start Time: {start_time}\n"
-            f"⏱️ वेळ: {minutes} मिनिटे\n"
-            f"🚪 Join Window: {join_secs} सेकंद\n\n"
-            f"🚀 टेस्ट सुरू करण्यासाठी खालील लिंक उघडा:\n{link}"
-        )
-        # Telegram share URL opens the native chat/channel chooser.
-        share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
-        share_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📤 डायरेक्ट फॉरवर्ड / शेअर करा", url=share_url)]
+        link = f"https://t.me/{me.username}?start=exam_{active_exam['id']}"
+        student_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]
         ])
         await q.message.reply_text(
-            f"📄 {name}\n🕚 Start Time: {start_time}\n⏱️ वेळ: {minutes} मिनिटे\n🚪 Join Window: {join_secs} सेकंद\n\nखालील बटण दाबा. Telegram चे शेअर मेनू उघडेल; तिथून ग्रुप किंवा विद्यार्थ्यांना निवडा.",
-            reply_markup=share_markup,
+            f"📄 {active_exam['name']}\n\nविद्यार्थ्यांना पाठवण्यासाठी हा मेसेज Telegram मधून Forward करा. विद्यार्थ्यांना फक्त 'स्टार्ट टेस्ट' बटण दिसेल.",
+            reply_markup=student_markup,
             protect_content=False
         )
 
