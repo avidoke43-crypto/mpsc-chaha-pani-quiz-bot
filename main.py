@@ -94,6 +94,12 @@ def init_db():
     );
     """)
 
+    question_columns = {
+        row[1] for row in con.execute("PRAGMA table_info(questions)").fetchall()
+    }
+    if "explanation" not in question_columns:
+        con.execute("ALTER TABLE questions ADD COLUMN explanation TEXT NOT NULL DEFAULT ''")
+
     # Migrate databases created by the earlier version.
     exam_columns = {
         row[1] for row in con.execute("PRAGMA table_info(exams)").fetchall()
@@ -154,16 +160,6 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "विद्यार्थी: /start, /join\n"
         "Admin: /admin\n\n"
         "परीक्षा सुरू असताना बॉटच्या वैयक्तिक Chat मध्ये /join पाठवा."
-    )
-
-
-async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("Admin परवानगी नाही.")
-        return
-    context.user_data.clear()
-    await update.message.reply_text(
-        "प्रश्न तयार करण्याची प्रक्रिया थांबवली. Admin Panel साठी /admin पाठवा."
     )
 
 
@@ -242,6 +238,34 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text_value = update.message.text.strip()
+
+    if mode == "explanation":
+        data = context.user_data.get("data", {})
+        correct = data.get("correct")
+        if correct is None:
+            context.user_data.clear()
+            await update.message.reply_text("प्रश्नाची माहिती हरवली आहे. कृपया पुन्हा प्रश्न जोडा.")
+            return
+        con = db()
+        if context.user_data.get("edit_id"):
+            con.execute("""
+                UPDATE questions SET question=?,a=?,b=?,c=?,d=?,correct=?,explanation=?
+                WHERE id=?
+            """, (data["question"], data["a"], data["b"], data["c"], data["d"],
+                  correct, text_value, context.user_data["edit_id"]))
+            msg = "✅ प्रश्न आणि स्पष्टीकरण अपडेट झाले."
+        else:
+            con.execute("""
+                INSERT INTO questions(question,a,b,c,d,correct,explanation)
+                VALUES(?,?,?,?,?,?,?)
+            """, (data["question"], data["a"], data["b"], data["c"], data["d"],
+                  correct, text_value))
+            msg = "✅ प्रश्न सेव्ह झाला."
+        con.commit()
+        con.close()
+        context.user_data.clear()
+        await update.message.reply_text(msg + "\\nआता पुढील प्रश्न लिहा:")
+        return
 
     setting_modes = {
         "set_count": ("question_count", "परीक्षेतील प्रश्नसंख्या"),
@@ -339,42 +363,45 @@ async def save_question(q, context):
         return
 
     correct = int(q.data.split(":")[1])
+    context.user_data["data"]["correct"] = correct
+    context.user_data["mode"] = "explanation"
+    await q.answer()
+    await q.message.reply_text(
+        "📝 या प्रश्नाचे स्पष्टीकरण लिहा.\\n"
+        "स्पष्टीकरण नको असल्यास '⏭️ स्पष्टीकरण स्किप करा' बटण दाबा.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("⏭️ स्पष्टीकरण स्किप करा", callback_data="skip_explanation")
+        ]])
+    )
+
+
+async def finalize_question(q, context, explanation=""):
+    data = context.user_data.get("data", {})
+    if context.user_data.get("mode") != "explanation" or not all(
+        k in data for k in ("question", "a", "b", "c", "d", "correct")
+    ):
+        await q.answer("प्रश्नाची माहिती अपूर्ण आहे.", show_alert=True)
+        return
     con = db()
-    if mode == "add":
+    if context.user_data.get("edit_id"):
         con.execute("""
-            INSERT INTO questions(question,a,b,c,d,correct)
-            VALUES(?,?,?,?,?,?)
-        """, (data["question"], data["a"], data["b"],
-              data["c"], data["d"], correct))
-        msg = "✅ प्रश्न सेव्ह झाला."
+            UPDATE questions SET question=?,a=?,b=?,c=?,d=?,correct=?,explanation=?
+            WHERE id=?
+        """, (data["question"], data["a"], data["b"], data["c"], data["d"],
+              data["correct"], explanation, context.user_data["edit_id"]))
+        msg = "✅ प्रश्न आणि स्पष्टीकरण अपडेट झाले."
     else:
         con.execute("""
-            UPDATE questions SET question=?,a=?,b=?,c=?,d=?,correct=?
-            WHERE id=?
-        """, (data["question"], data["a"], data["b"],
-              data["c"], data["d"], correct,
-              context.user_data["edit_id"]))
-        msg = "✅ प्रश्न अपडेट झाला."
+            INSERT INTO questions(question,a,b,c,d,correct,explanation)
+            VALUES(?,?,?,?,?,?,?)
+        """, (data["question"], data["a"], data["b"], data["c"], data["d"],
+              data["correct"], explanation))
+        msg = "✅ प्रश्न सेव्ह झाला."
     con.commit()
     con.close()
+    context.user_data.clear()
     await q.answer("सेव्ह झाले.")
-
-    if mode == "add":
-        # Keep the add-question flow active so the next question can be entered
-        # immediately without pressing the admin panel button again.
-        context.user_data.clear()
-        context.user_data.update({
-            "mode": "add",
-            "stage": 0,
-            "data": {}
-        })
-        await q.message.reply_text(
-            "✅ प्रश्न सेव्ह झाला.\n\n"
-            "आता पुढील प्रश्न लिहा:"
-        )
-    else:
-        context.user_data.clear()
-        await q.message.reply_text(msg)
+    await q.message.reply_text(msg + "\\nआता पुढील प्रश्न लिहा:")
 
 
 # ---------- EXAM START / STOP ----------
@@ -535,7 +562,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     con.execute("""
         INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,?)
+        VALUES(?,?,?,?,?,?,NULL)
     """, (exam_id, user.id, user.full_name, 0, 0, 0, None))
     con.commit()
     con.close()
@@ -596,9 +623,7 @@ async def run_student(application, uid, exam_id):
             p["event"].clear()
             p["answer"] = None
             await send_current_question(application, uid, p)
-
-            remaining = active_exam["deadline"] - time.monotonic()
-            try:
+                        try:
                 await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
             except asyncio.TimeoutError:
                 break
@@ -634,16 +659,14 @@ async def run_student(application, uid, exam_id):
 
             try:
                 await application.bot.edit_message_reply_markup(
-                    chat_id=uid,
-                    message_id=p["message_id"],
-                    reply_markup=None
+                    chat_id=uid, message_id=p["message_id"], reply_markup=None
                 )
             except Exception:
                 pass
 
             p["index"] += 1
 
-        # सर्व प्रश्न पूर्ण झाल्यानंतर सबमिशन
+        # If all questions are answered, allow submission only after 3 minutes.
         if p["index"] >= count and active_exam and active_exam["id"] == exam_id and active_exam["active"]:
             await application.bot.send_message(
                 uid,
@@ -656,6 +679,7 @@ async def run_student(application, uid, exam_id):
             )
             p["event"].clear()
             remaining = active_exam["deadline"] - time.monotonic()
+            
             try:
                 await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
             except asyncio.TimeoutError:
@@ -663,7 +687,6 @@ async def run_student(application, uid, exam_id):
 
         elapsed = max(0.0, time.monotonic() - p["started"])
         completed = int(p["submitted"] and p["index"] >= count)
-
         con = db()
         con.execute("""
             UPDATE results
@@ -682,6 +705,37 @@ async def run_student(application, uid, exam_id):
             f"अनुत्तरित: {count-p['attempted']}\n"
             f"लागलेला वेळ: {int(elapsed//60)} मिनिटे {int(elapsed%60)} सेकंद"
         )
+
+        # Detailed answer review: correct answer and optional explanation.
+        con = db()
+        for number, item in enumerate(p["questions"], 1):
+            qid, question, a, b, c, d, correct = item
+            answer_row = con.execute(
+                "SELECT selected_original FROM exam_answers WHERE exam_id=? AND user_id=? AND question_id=?",
+                (exam_id, uid, qid)
+            ).fetchone()
+            explanation_row = con.execute(
+                "SELECT explanation FROM questions WHERE id=?", (qid,)
+            ).fetchone()
+            option_values = [a, b, c, d]
+            correct_text = option_values[correct]
+            if answer_row is None:
+                chosen_text = "उत्तर दिले नाही"
+                mark = "⚪"
+            else:
+                chosen = answer_row[0]
+                chosen_text = f"{chr(65 + chosen)}. {option_values[chosen]}"
+                mark = "✅" if chosen == correct else "❌"
+            explanation = (explanation_row[0] or "").strip() if explanation_row else ""
+            review = (
+                f"{mark} प्रश्न {number}: {question}\n"
+                f"तुमचे उत्तर: {chosen_text}\n"
+                f"योग्य उत्तर: {chr(65 + correct)}. {correct_text}"
+            )
+            if explanation:
+                review += f"\n📝 स्पष्टीकरण: {explanation}"
+            await application.bot.send_message(uid, review)
+        con.close()
     except Exception:
         log.exception("Student quiz failed: %s", uid)
     finally:
@@ -729,11 +783,7 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    try:
-        uid = int(q.data.split(":")[1])
-    except Exception:
-        await q.answer("अवैध विनंती.", show_alert=True)
-        return
+    uid = int(q.data.split(":")[1])
 
     if q.from_user.id != uid:
         await q.answer("हे बटण तुमच्यासाठी नाही.", show_alert=True)
@@ -769,6 +819,8 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
         pass
+
+
 # ---------- RESULTS ----------
 async def show_results(q):
     con = db()
@@ -885,21 +937,23 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("correct:"):
         await save_question(q, context)
 
+    elif data == "skip_explanation":
+        await finalize_question(q, context, "")
+
 
 # ---------- MAIN ----------
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("HIT-U मध्ये BOT_TOKEN सेट करा.")
+        raise RuntimeError("Railway मध्ये BOT_TOKEN सेट करा.")
 
     if not ADMIN_IDS:
-        raise RuntimeError("HIT-U मध्ये ADMIN_IDS सेट करा.")
+        raise RuntimeError("Railway मध्ये ADMIN_IDS सेट करा.")
 
     init_db()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("join", join_exam))
 
@@ -915,3 +969,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+  
