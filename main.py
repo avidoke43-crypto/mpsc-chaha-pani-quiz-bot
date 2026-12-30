@@ -778,8 +778,20 @@ async def start_exam(q, context):
     if not paper:
         con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
     name, count, minutes, join_secs, start_time = paper
-    questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
+    # Keep subjects in contiguous blocks, but shuffle question order inside each subject.
+    subject_rows = con.execute(
+        "SELECT q.subject,q.id,q.question,q.a,q.b,q.c,q.d,q.correct "
+        "FROM paper_questions pq JOIN questions q ON q.id=pq.question_id "
+        "WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)
+    ).fetchall()
     con.close()
+    subject_groups = {}
+    for row in subject_rows:
+        subject_groups.setdefault(row[0] or "इतर", []).append(tuple(row[1:]))
+    questions = []
+    for subject_questions in subject_groups.values():
+        random.shuffle(subject_questions)
+        questions.extend(subject_questions)
     if len(questions) != count:
         await q.answer(f"या पेपरमध्ये {count} प्रश्न आवश्यक; सध्या {len(questions)} जोडले आहेत.", show_alert=True); return
     ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -944,8 +956,9 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
     con.commit()
     con.close()
 
+    # Question order is already shuffled within subject blocks at exam start.
+    # Do not shuffle the full list here, otherwise topics would be mixed.
     personal = list(active_exam["questions"])
-    random.shuffle(personal)
     participants[user.id] = {
         "name": user.full_name,
         "questions": personal,
@@ -1335,7 +1348,8 @@ async def show_paper_list(q):
             [InlineKeyboardButton("✏️ प्रश्नपत्रिकेचे नाव", callback_data=f"paperfield:name:{pid}")],
             [InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}"), InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
             [InlineKeyboardButton("🚪 Join Window", callback_data=f"paperfield:join:{pid}")],
-            [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")]
+            [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")],
+            [InlineKeyboardButton("📤 टेस्ट शेअर करा", callback_data=f"papershare:{pid}")]
         ])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nप्रश्नसंख्या: {count}\n"
@@ -1424,6 +1438,28 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "paper_start":
         await paper_buttons(q, "paperstart")
+
+    elif data.startswith("papershare:"):
+        paper_id = int(data.split(":")[1])
+        con = db()
+        row = con.execute(
+            "SELECT name,start_time,total_minutes,join_window_seconds FROM papers WHERE paper_id=?",
+            (paper_id,)
+        ).fetchone()
+        con.close()
+        await q.answer()
+        if not row:
+            await q.message.reply_text("प्रश्नपत्रिका सापडली नाही.")
+            return
+        name, start_time, minutes, join_secs = row
+        me = await context.bot.get_me()
+        link = f"https://t.me/{me.username}?start=exam_paper_{paper_id}"
+        share_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]])
+        await q.message.reply_text(
+            f"📄 {name}\n🕚 Start Time: {start_time}\n⏱️ वेळ: {minutes} मिनिटे\n🚪 Join Window: {join_secs} सेकंद\n\nखालील मेसेज विद्यार्थ्यांना फॉरवर्ड करा:",
+            reply_markup=share_markup,
+            protect_content=False
+        )
 
     elif data.startswith("paperstart:"):
         context.user_data["selected_paper_id"] = int(data.split(":")[1])
