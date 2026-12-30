@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 import datetime
+from urllib.parse import quote
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -1454,9 +1455,20 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name, start_time, minutes, join_secs = row
         me = await context.bot.get_me()
         link = f"https://t.me/{me.username}?start=exam_paper_{paper_id}"
-        share_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🚀 स्टार्ट टेस्ट", url=link)]])
+        share_text = (
+            f"📄 {name}\n"
+            f"🕚 Start Time: {start_time}\n"
+            f"⏱️ वेळ: {minutes} मिनिटे\n"
+            f"🚪 Join Window: {join_secs} सेकंद\n\n"
+            f"🚀 टेस्ट सुरू करण्यासाठी खालील लिंक उघडा:\n{link}"
+        )
+        # Telegram share URL opens the native chat/channel chooser.
+        share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
+        share_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 डायरेक्ट फॉरवर्ड / शेअर करा", url=share_url)]
+        ])
         await q.message.reply_text(
-            f"📄 {name}\n🕚 Start Time: {start_time}\n⏱️ वेळ: {minutes} मिनिटे\n🚪 Join Window: {join_secs} सेकंद\n\nखालील मेसेज विद्यार्थ्यांना फॉरवर्ड करा:",
+            f"📄 {name}\n🕚 Start Time: {start_time}\n⏱️ वेळ: {minutes} मिनिटे\n🚪 Join Window: {join_secs} सेकंद\n\nखालील बटण दाबा. Telegram चे शेअर मेनू उघडेल; तिथून ग्रुप किंवा विद्यार्थ्यांना निवडा.",
             reply_markup=share_markup,
             protect_content=False
         )
