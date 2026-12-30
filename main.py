@@ -65,6 +65,7 @@ def init_db():
         exam_date TEXT NOT NULL,
         question_count INTEGER NOT NULL,
         total_minutes INTEGER NOT NULL,
+        join_window_seconds INTEGER NOT NULL DEFAULT 60,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -113,6 +114,10 @@ def init_db():
     );
     """)
 
+    paper_columns = {row[1] for row in con.execute("PRAGMA table_info(papers)").fetchall()}
+    if "join_window_seconds" not in paper_columns:
+        con.execute("ALTER TABLE papers ADD COLUMN join_window_seconds INTEGER NOT NULL DEFAULT 60")
+
     question_columns = {
         row[1] for row in con.execute("PRAGMA table_info(questions)").fetchall()
     }
@@ -150,7 +155,7 @@ def init_db():
     if "time_taken_seconds" not in answer_columns:
         con.execute("ALTER TABLE exam_answers ADD COLUMN time_taken_seconds REAL")
 
-    defaults = {"question_count": "20", "total_minutes": "15", "min_submit_minutes": "0", "join_window_seconds": "60"}
+    defaults = {"question_count": "20", "total_minutes": "15", "join_window_seconds": "60"}
     for key, value in defaults.items():
         con.execute(
             "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)",
@@ -272,7 +277,6 @@ async def show_settings(q):
         "⚙️ सध्याची सेटिंग\n\n"
         f"प्रश्नसंख्या: {get_setting('question_count')}\n"
         f"एकूण वेळ: {get_setting('total_minutes')} मिनिटे\n"
-        f"किमान सबमिशन वेळ: {get_setting('min_submit_minutes')} मिनिटे\n"
         f"Join Window: {get_setting('join_window_seconds')} सेकंद\n"
         "प्रत्येक प्रश्नाला स्वतंत्र वेळ: नाही"
     )
@@ -398,7 +402,8 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "paper_edit_name": "name",
         "paper_edit_date": "exam_date",
         "paper_edit_count": "question_count",
-        "paper_edit_minutes": "total_minutes"
+        "paper_edit_minutes": "total_minutes",
+        "paper_edit_join": "join_window_seconds"
     }
     if mode in paper_edit_modes:
         paper_id = context.user_data.get("paper_id")
@@ -411,10 +416,10 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("तारीख YYYY-MM-DD स्वरूपात द्या.")
                 return
             value = text_value
-        elif key in ("question_count", "total_minutes"):
+        elif key in ("question_count", "total_minutes", "join_window_seconds"):
             try:
                 value = int(text_value)
-                if value < 1: raise ValueError
+                if value < (0 if key == "join_window_seconds" else 1): raise ValueError
             except ValueError:
                 await update.message.reply_text("1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
                 return
@@ -425,7 +430,8 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         con.commit(); con.close()
         sequence = {"paper_edit_name": ("paper_edit_date", "नवीन तारीख YYYY-MM-DD मध्ये द्या:"),
                     "paper_edit_date": ("paper_edit_count", "नवीन प्रश्नसंख्या द्या:"),
-                    "paper_edit_count": ("paper_edit_minutes", "नवीन एकूण वेळ (मिनिटे) द्या:")}
+                    "paper_edit_count": ("paper_edit_minutes", "नवीन एकूण वेळ (मिनिटे) द्या:"),
+                    "paper_edit_minutes": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
         if mode in sequence:
             next_mode, prompt = sequence[mode]
             context.user_data["mode"] = next_mode
@@ -473,46 +479,57 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if total < 1:
             await update.message.reply_text("किमान एका विषयातून 1 प्रश्न निवडा.")
             return
+        context.user_data["paper_data"]["question_count"] = total
+        context.user_data["mode"] = "paper_library_minutes"
+        await update.message.reply_text(f"एकूण {total} प्रश्न निवडले. या प्रश्नपत्रिकेसाठी परीक्षा किती मिनिटांची ठेवायची?")
+        return
+
+    if mode == "paper_library_minutes":
+        try:
+            mins = int(text_value)
+            if mins < 1: raise ValueError
+        except ValueError:
+            await update.message.reply_text("1 किंवा त्यापेक्षा जास्त मिनिटे द्या.")
+            return
+        context.user_data["paper_data"]["total_minutes"] = mins
+        context.user_data["mode"] = "paper_library_join"
+        await update.message.reply_text("या प्रश्नपत्रिकेसाठी Join Window किती सेकंद ठेवायची? (उदा. 30, 60, 120)")
+        return
+
+    if mode == "paper_library_join":
+        try:
+            join_secs = int(text_value)
+            if join_secs < 0: raise ValueError
+        except ValueError:
+            await update.message.reply_text("0 किंवा त्यापेक्षा मोठे सेकंद द्या.")
+            return
+        data = context.user_data["paper_data"]
+        counts = context.user_data.get("paper_subject_counts", {})
+        total = data["question_count"]
         con = db()
         selected = []
         shortages = []
         for subj, amount in counts.items():
             if amount:
-                rows = con.execute(
-                    "SELECT id FROM questions WHERE subject=? AND used=0 ORDER BY RANDOM() LIMIT ?",
-                    (subj, amount)
-                ).fetchall()
-                if len(rows) < amount:
-                    shortages.append(f"{subj}: मागितले {amount}, उपलब्ध {len(rows)}")
+                rows = con.execute("SELECT id FROM questions WHERE subject=? AND used=0 ORDER BY RANDOM() LIMIT ?", (subj, amount)).fetchall()
+                if len(rows) < amount: shortages.append(f"{subj}: मागितले {amount}, उपलब्ध {len(rows)}")
                 selected.extend((subj, row[0]) for row in rows)
         if shortages:
             con.close()
-            await update.message.reply_text(
-                "❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) +
-                "\nप्रश्न वाढवा किंवा त्या विषयाची संख्या कमी करा. ही प्रश्नपत्रिका अजून सेव्ह केलेली नाही."
-            )
+            await update.message.reply_text("❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) + "\nप्रश्न वाढवा किंवा संख्या कमी करा.")
             return
-        data = context.user_data["paper_data"]
-        cur = con.execute(
-            "INSERT INTO papers(name,exam_date,question_count,total_minutes) VALUES(?,?,?,?)",
-            (data["name"], data["exam_date"], total, data["total_minutes"])
-        )
+        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds) VALUES(?,?,?,?,?)", (data["name"], "", total, data["total_minutes"], join_secs))
         paper_id = cur.lastrowid
         random.shuffle(selected)
         for pos, (_, qid) in enumerate(selected):
-            con.execute(
-                "INSERT INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)",
-                (paper_id, qid, pos)
-            )
-            # Reserve the selected library question so it cannot be reused in another paper/exam.
+            con.execute("INSERT INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)", (paper_id, qid, pos))
             con.execute("UPDATE questions SET used=1 WHERE id=?", (qid,))
-        con.commit()
-        con.close()
+        con.commit(); con.close()
         summary = "\n".join(f"{subj}: {amount}" for subj, amount in counts.items() if amount)
         context.user_data.clear()
         await update.message.reply_text(
             f"✅ प्रश्नपत्रिका लायब्ररीतून तयार झाली!\nID: {paper_id}\nनाव: {data['name']}\n"
-            f"एकूण प्रश्न: {total}\nपरीक्षेचा डीफॉल्ट वेळ: {data['total_minutes']} मिनिटे\n\n"
+            f"एकूण प्रश्न: {total}\nपरीक्षेचा वेळ: {data['total_minutes']} मिनिटे\nJoin Window: {join_secs} सेकंद\n\n"
             f"विषयनिहाय निवड:\n{summary}\n\nप्रश्न आपोआप या पेपरमध्ये जोडले आहेत."
         )
         return
@@ -571,7 +588,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             con.execute("UPDATE questions SET used=1 WHERE id=?", (row[0],))
         con.commit(); con.close()
         global active_exam, participants, student_tasks, monitor_task
-        now=time.monotonic(); active_exam={"id":exam_id,"questions":selected,"count":total,"minutes":mins,"min_submit_minutes":0,"started":now,"join_deadline":now+secs,"deadline":now+secs+mins*60,"active":True}
+        now=time.monotonic(); active_exam={"id":exam_id,"questions":selected,"count":total,"minutes":mins,"started":now,"join_deadline":now+secs,"deadline":now+secs+mins*60,"active":True}
         participants={}; student_tasks={}; context.user_data.clear()
         me=await context.bot.get_me(); link=f"https://t.me/{me.username}?start=exam_{exam_id}"
         notice=("🚀 MPSC Chaha Pani परीक्षा सुरू!\n"+"\n".join(f"{k}: {v}" for k,v in counts.items() if v)+f"\nएकूण प्रश्न: {total}\nपरीक्षा वेळ: {mins} मिनिटे\nJoin Window: {secs} सेकंद\n\nसहभागासाठी: {link}")
@@ -585,20 +602,17 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     setting_modes = {
         "set_count": ("question_count", "परीक्षेतील प्रश्नसंख्या"),
         "set_total": ("total_minutes", "एकूण वेळ (मिनिटे)"),
-        "set_min_submit": ("min_submit_minutes", "किमान सबमिशन वेळ (मिनिटे)"),
         "set_join_window": ("join_window_seconds", "Join Window (सेकंद)")
     }
     if mode in setting_modes:
         try:
             value = int(text_value)
-            minimum = 3 if mode == "set_total" else (0 if mode == "set_min_submit" else 1)
+            minimum = 1
             if value < minimum:
                 raise ValueError
         except ValueError:
             if mode == "set_total":
                 await update.message.reply_text("एकूण वेळ किमान 3 मिनिटे असणे आवश्यक आहे.")
-            elif mode == "set_min_submit":
-                await update.message.reply_text("किमान सबमिशन वेळ 0 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
             else:
                 await update.message.reply_text("कृपया 1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
             return
@@ -749,23 +763,17 @@ async def start_exam(q, context):
     paper_id = context.user_data.pop("selected_paper_id", None)
     if paper_id:
         con = db()
-        paper = con.execute("SELECT question_count,total_minutes FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+        paper = con.execute("SELECT question_count,total_minutes,join_window_seconds FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
         if not paper:
             con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
-        count, minutes = paper
+        count, minutes, paper_join_seconds = paper
         questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
         con.close()
     else:
         count = int(get_setting("question_count"))
         minutes = int(get_setting("total_minutes"))
+        paper_join_seconds = int(get_setting("join_window_seconds"))
         questions = None
-    min_submit_minutes = int(get_setting("min_submit_minutes"))
-    if min_submit_minutes > minutes:
-        await q.answer(
-            "किमान सबमिशन वेळ ही एकूण परीक्षेच्या वेळेपेक्षा जास्त असू शकत नाही.",
-            show_alert=True
-        )
-        return
 
     if questions is None:
         con = db()
@@ -803,10 +811,9 @@ async def start_exam(q, context):
         "questions": selected,
         "count": count,
         "minutes": minutes,
-        "min_submit_minutes": min_submit_minutes,
         "started": now,
-        "deadline": now + minutes * 60,
-        "join_deadline": now + int(get_setting("join_window_seconds")),
+        "deadline": now + int(paper_join_seconds) + minutes * 60,
+        "join_deadline": now + int(paper_join_seconds),
         "active": True
     }
     participants = {}
@@ -816,7 +823,7 @@ async def start_exam(q, context):
     notice = (
         "🚀 MPSC Chaha Pani परीक्षा सुरू!\n\n"
         f"प्रश्न: {count}\n"
-        f"एकूण वेळ: {minutes} मिनिटे\n"
+        f"एकूण वेळ: {minutes} मिनिटे\nJoin Window: {paper_join_seconds} सेकंद\n"
         "प्रत्येक प्रश्नाला स्वतंत्र वेळ नाही.\n"
         "सर्व प्रश्नांची उत्तरे दिल्यावर लगेच सबमिट करता येईल.\n\n"
         "सहभागी होण्यासाठी बॉटच्या वैयक्तिक Chat मध्ये /join पाठवा."
@@ -964,6 +971,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "started": time.monotonic(),
         "submitted": False
     }
+    participants[user.id]["timer_task"] = asyncio.create_task(student_timer(context.application, user.id, participants[user.id], exam_id))
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
@@ -990,6 +998,25 @@ async def send_current_question(application, uid, p):
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
     p["message_id"] = msg.message_id
+
+
+async def student_timer(application, uid, p, exam_id):
+    """Show a live countdown of the full exam duration in the student's private chat."""
+    try:
+        msg = await application.bot.send_message(uid, "⏳ उरलेला वेळ मोजत आहे...")
+        p["timer_message_id"] = msg.message_id
+        while active_exam and active_exam.get("id") == exam_id and active_exam.get("active") and not p.get("submitted"):
+            remaining = max(0, int(active_exam["deadline"] - time.monotonic() + 0.999))
+            mins, secs = divmod(remaining, 60)
+            try:
+                await application.bot.edit_message_text(chat_id=uid, message_id=msg.message_id, text=f"⏳ परीक्षेसाठी उरलेला वेळ: {mins:02d}:{secs:02d}")
+            except Exception:
+                pass
+            if remaining <= 0:
+                break
+            await asyncio.sleep(1)
+    except Exception:
+        log.exception("Student timer failed: %s", uid)
 
 
 async def run_student(application, uid, exam_id):
@@ -1199,16 +1226,6 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("आधी सर्व प्रश्नांची उत्तरे द्या.", show_alert=True)
         return
 
-    elapsed = time.monotonic() - p["started"]
-    minimum_seconds = active_exam["min_submit_minutes"] * 60
-    if elapsed < minimum_seconds:
-        left = int(minimum_seconds - elapsed)
-        await q.answer(
-            f"सबमिट करण्यासाठी अजून {left} सेकंद थांबा.",
-            show_alert=True
-        )
-        return
-
     if p["submitted"]:
         await q.answer("टेस्ट आधीच सबमिट झाली आहे.")
         return
@@ -1361,25 +1378,25 @@ async def show_dashboard(q):
 
 async def paper_buttons(q, action):
     con = db()
-    rows = con.execute("SELECT paper_id,name,exam_date,question_count,total_minutes FROM papers ORDER BY exam_date,paper_id").fetchall()
+    rows = con.execute("SELECT paper_id,name,exam_date,question_count,total_minutes,join_window_seconds FROM papers ORDER BY paper_id").fetchall()
     con.close()
     await q.answer()
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका तयार नाही. आधी 'नवीन प्रश्नपत्रिका तयार करा' निवडा.")
         return
     buttons = []
-    for pid, name, date, count, minutes in rows:
-        buttons.append([InlineKeyboardButton(f"{date} | {name} ({count} प्रश्न, {minutes} मि.)", callback_data=f"{action}:{pid}")])
+    for pid, name, date, count, minutes, join_secs in rows:
+        buttons.append([InlineKeyboardButton(f"{name} ({count} प्रश्न, {minutes} मि., Join {join_secs} से.)", callback_data=f"{action}:{pid}")])
     await q.message.reply_text("प्रश्नपत्रिका निवडा:", reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def show_paper_list(q):
     con = db()
-    rows = con.execute("SELECT p.paper_id,p.name,p.exam_date,p.question_count,p.total_minutes,COUNT(pq.question_id) FROM papers p LEFT JOIN paper_questions pq ON pq.paper_id=p.paper_id GROUP BY p.paper_id ORDER BY p.exam_date,p.paper_id").fetchall()
+    rows = con.execute("SELECT p.paper_id,p.name,p.exam_date,p.question_count,p.total_minutes,p.join_window_seconds,COUNT(pq.question_id) FROM papers p LEFT JOIN paper_questions pq ON pq.paper_id=p.paper_id GROUP BY p.paper_id ORDER BY p.exam_date,p.paper_id").fetchall()
     con.close(); await q.answer()
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका नाहीत."); return
-    for pid,name,date,count,minutes,added in rows:
+    for pid,name,date,count,minutes,join_secs,added in rows:
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ या पेपरची माहिती एडिट", callback_data=f"paperedit:{pid}")]])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nतारीख: {date}\nप्रश्नसंख्या: {count}\n"
@@ -1416,7 +1433,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu_results":
         await q.answer(); await q.message.reply_text("🏆 निकाल व रँकिंग", reply_markup=submenu([("ताज्या परीक्षेचा निकाल","results"),("Answer Review विद्यार्थ्यांना पाठवा","send_reviews"),("डॅशबोर्ड","dashboard"),("प्रश्नपत्रिकेनुसार निकाल","paper_results")]))
     elif data == "menu_settings":
-        await q.answer(); await q.message.reply_text("⚙️ सर्व सेटिंग", reply_markup=submenu([("एकूण वेळ","set_total"),("Join Window","set_join_window"),("किमान सबमिशन वेळ","set_min_submit"),("सेटिंग पाहा","settings")]))
+        await q.answer(); await q.message.reply_text("⚙️ सर्व सेटिंग", reply_markup=submenu([("डीफॉल्ट एकूण वेळ","set_total"),("डीफॉल्ट Join Window","set_join_window"),("सेटिंग पाहा","settings")]))
     elif data == "subject_add":
         await q.answer(); await q.message.reply_text("प्रश्न कोणत्या विषयाचा?", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(x,callback_data="addsubject:"+str(i))] for i,x in enumerate(SUBJECTS)]))
     elif data.startswith("addsubject:"):
@@ -1495,14 +1512,13 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "settings":
         await show_settings(q)
 
-    elif data in ("set_count", "set_total", "set_min_submit", "set_join_window"):
+    elif data in ("set_count", "set_total", "set_join_window"):
         context.user_data.clear()
         context.user_data["mode"] = data
 
         prompts = {
             "set_count": "परीक्षेत किती प्रश्न विचारायचे?",
             "set_total": "एकूण परीक्षा किती मिनिटे चालवायची?",
-            "set_min_submit": "किमान सबमिशन वेळ किती मिनिटे? 0 म्हणजे लगेच.",
             "set_join_window": "Join Window किती सेकंद? (उदा. 30, 60, 120)",
         }
 
