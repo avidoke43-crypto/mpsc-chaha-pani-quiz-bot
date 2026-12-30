@@ -124,6 +124,8 @@ def init_db():
         con.execute("ALTER TABLE papers ADD COLUMN join_window_seconds INTEGER NOT NULL DEFAULT 60")
     if "start_time" not in paper_columns:
         con.execute("ALTER TABLE papers ADD COLUMN start_time TEXT NOT NULL DEFAULT '00:00'")
+    if "exam_date" not in paper_columns:
+        con.execute("ALTER TABLE papers ADD COLUMN exam_date TEXT NOT NULL DEFAULT ''")
 
     result_columns = {row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()}
     if "username" not in result_columns:
@@ -205,6 +207,14 @@ def parse_start_time(value):
         except ValueError:
             continue
     raise ValueError("वेळ HH:MM किंवा 11:00 AM स्वरूपात द्या.")
+
+
+def parse_exam_date(value):
+    value = value.strip()
+    try:
+        return datetime.datetime.strptime(value, "%d-%m-%Y").strftime("%d-%m-%Y")
+    except ValueError:
+        raise ValueError("तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
 
 
 def is_admin(uid):
@@ -483,13 +493,20 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper_edit_modes = {
         "paper_edit_name": "name",
         "paper_edit_start": "start_time",
+        "paper_edit_date": "exam_date",
         "paper_edit_minutes": "total_minutes",
         "paper_edit_join": "join_window_seconds"
     }
     if mode in paper_edit_modes:
         paper_id = context.user_data.get("paper_id")
         key = paper_edit_modes[mode]
-        if key == "start_time":
+        if key == "exam_date":
+            try:
+                value = parse_exam_date(text_value)
+            except ValueError:
+                await update.message.reply_text("तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
+                return
+        elif key == "start_time":
             try:
                 value = parse_start_time(text_value)
             except ValueError:
@@ -620,8 +637,20 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("0 किंवा त्यापेक्षा मोठे सेकंद द्या.")
             return
         context.user_data["paper_data"]["join_window_seconds"] = join_secs
+        context.user_data["mode"] = "paper_library_date"
+        await update.message.reply_text("परीक्षेची तारीख द्या (DD-MM-YYYY). उदा. 31-12-2026")
+        return
+
+    if mode == "paper_library_date":
+        try:
+            exam_date = parse_exam_date(text_value)
+        except ValueError:
+            await update.message.reply_text("❌ तारीख DD-MM-YYYY स्वरूपात द्या. उदा. 31-12-2026")
+            return
+        context.user_data["paper_data"]["exam_date"] = exam_date
         context.user_data["mode"] = "paper_library_start"
-        await update.message.reply_text("प्रश्नपत्रिकेचा Start Time द्या (उदा. 11:00 AM किंवा 23:00).")
+        await update.message.reply_text("त्या दिवशीचा Start Time द्या (उदा. 11:00 AM किंवा 23:00).")
+        return
         return
 
     if mode == "paper_library_start":
@@ -647,7 +676,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             con.close()
             await update.message.reply_text("❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) + "\nप्रश्न वाढवा किंवा संख्या कमी करा.")
             return
-        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time) VALUES(?,?,?,?,?,?)", (data["name"], "", total, data["total_minutes"], join_secs, start_time))
+        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time) VALUES(?,?,?,?,?,?)", (data["name"], data["exam_date"], total, data["total_minutes"], join_secs, start_time))
         paper_id = cur.lastrowid
         random.shuffle(selected)
         for pos, (_, qid) in enumerate(selected):
@@ -828,10 +857,10 @@ async def start_exam(q, context):
         await q.answer("प्रश्नपत्रिका निवडा.", show_alert=True)
         return
     con = db()
-    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time,exam_date FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
     if not paper:
         con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
-    name, count, minutes, join_secs, start_time = paper
+    name, count, minutes, join_secs, start_time, exam_date = paper
     # Keep subjects in contiguous blocks, but shuffle question order inside each subject.
     subject_rows = con.execute(
         "SELECT q.subject,q.id,q.question,q.a,q.b,q.c,q.d,q.correct "
@@ -851,9 +880,19 @@ async def start_exam(q, context):
     ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     now = datetime.datetime.now(ist)
     hh, mm = map(int, start_time.split(":"))
-    scheduled = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if scheduled <= now:
-        scheduled += datetime.timedelta(days=1)
+    # Use the selected local time for today. Do not silently roll a missed
+    # start time into tomorrow: once its join window has passed, entry must
+    # be rejected as expired rather than reported as "not started".
+    try:
+        scheduled_date = datetime.datetime.strptime(exam_date, "%d-%m-%Y").date()
+    except (ValueError, TypeError):
+        await q.answer("प्रश्नपत्रिकेची तारीख DD-MM-YYYY मध्ये सेट करा.", show_alert=True)
+        return
+    scheduled = datetime.datetime.combine(
+        scheduled_date,
+        datetime.time(hour=hh, minute=mm),
+        tzinfo=ist
+    )
     delay = (scheduled - now).total_seconds()
     exam_id = uuid.uuid4().hex
     con = db()
@@ -1397,7 +1436,8 @@ async def show_paper_list(q):
     for pid,name,start_time,count,minutes,join_secs,added in rows:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("✏️ प्रश्नपत्रिकेचे नाव", callback_data=f"paperfield:name:{pid}")],
-            [InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}"), InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
+            [InlineKeyboardButton("📅 तारीख", callback_data=f"paperfield:date:{pid}"), InlineKeyboardButton("🕚 Start Time", callback_data=f"paperfield:start:{pid}")],
+            [InlineKeyboardButton("⏱️ End Time / कालावधी", callback_data=f"paperfield:minutes:{pid}")],
             [InlineKeyboardButton("🚪 Join Window", callback_data=f"paperfield:join:{pid}")],
             [InlineKeyboardButton("📝 प्रश्न एडिट", callback_data=f"paperreplace:{pid}")],
             [InlineKeyboardButton("📤 टेस्ट शेअर करा", callback_data=f"papershare:{pid}")]
@@ -1473,6 +1513,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("paperfield:"):
         _, field, paper_id = data.split(":")
         modes = {"name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
+                 "date": ("paper_edit_date", "नवीन तारीख DD-MM-YYYY स्वरूपात द्या (उदा. 31-12-2026):"),
                  "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
                  "minutes": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
                  "join": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
