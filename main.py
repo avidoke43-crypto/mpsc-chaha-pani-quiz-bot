@@ -634,8 +634,11 @@ async def run_student(application, uid, exam_id):
 
             try:
                 await application.bot.edit_message_reply_markup(
-                    chat_id=uid, message_id=p["message_id"], reply_markup=None
-                    
+                    chat_id=uid,
+                    message_id=p["message_id"],
+                    repl
+y_markup=None)
+                )
             except Exception:
                 pass
 
@@ -767,8 +770,6 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
         pass
-
-
 # ---------- RESULTS ----------
 async def show_results(q):
     con = db()
@@ -889,10 +890,10 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------- MAIN ----------
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Railway मध्ये BOT_TOKEN सेट करा.")
+        raise RuntimeError("HIT-U मध्ये BOT_TOKEN सेट करा.")
 
     if not ADMIN_IDS:
-        raise RuntimeError("Railway मध्ये ADMIN_IDS सेट करा.")
+        raise RuntimeError("HIT-U मध्ये ADMIN_IDS सेट करा.")
 
     init_db()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
@@ -915,6 +916,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-                )
-        
