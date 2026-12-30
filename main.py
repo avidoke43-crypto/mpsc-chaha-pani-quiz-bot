@@ -58,12 +58,30 @@ def init_db():
         value TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS papers (
+        paper_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        exam_date TEXT NOT NULL,
+        question_count INTEGER NOT NULL,
+        total_minutes INTEGER NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_questions (
+        paper_id INTEGER NOT NULL,
+        question_id INTEGER NOT NULL,
+        position INTEGER NOT NULL,
+        PRIMARY KEY(paper_id, question_id),
+        UNIQUE(paper_id, position)
+    );
+
     CREATE TABLE IF NOT EXISTS exams (
         exam_id TEXT PRIMARY KEY,
         started_at TEXT DEFAULT CURRENT_TIMESTAMP,
         question_count INTEGER NOT NULL,
         total_minutes INTEGER NOT NULL,
-        status TEXT NOT NULL
+        status TEXT NOT NULL,
+        paper_id INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS exam_questions (
@@ -106,6 +124,10 @@ def init_db():
     }
     if "total_minutes" not in exam_columns:
         con.execute("ALTER TABLE exams ADD COLUMN total_minutes INTEGER NOT NULL DEFAULT 15")
+
+    exam_columns = {row[1] for row in con.execute("PRAGMA table_info(exams)").fetchall()}
+    if "paper_id" not in exam_columns:
+        con.execute("ALTER TABLE exams ADD COLUMN paper_id INTEGER")
 
     result_columns = {
         row[1] for row in con.execute("PRAGMA table_info(results)").fetchall()
@@ -154,6 +176,13 @@ def is_admin(uid):
 
 # ---------- COMMON ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args and context.args[0].startswith("exam_"):
+        requested_exam = context.args[0][5:]
+        if active_exam and active_exam.get("id") == requested_exam and active_exam.get("active"):
+            await join_exam(update, context)
+            return
+        await update.message.reply_text("ही परीक्षा सध्या सुरू नाही किंवा लिंकची मुदत संपली आहे.")
+        return
     await update.message.reply_text(
         "🙏 MPSC Chaha Pani Quiz Bot\n\n"
         "परीक्षेत सहभागी होण्यासाठी /join पाठवा.\n"
@@ -172,7 +201,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------- ADMIN PANEL ----------
 def admin_markup():
     rows = [
-        [InlineKeyboardButton("➕ नवीन प्रश्न", callback_data="add")],
+        [InlineKeyboardButton("📁 नवीन प्रश्नपत्रिका तयार करा", callback_data="paper_create")],
+        [InlineKeyboardButton("📚 प्रश्नपत्रिकेत प्रश्न जोडा", callback_data="paper_add_questions")],
+        [InlineKeyboardButton("🗂️ प्रश्नपत्रिका यादी / एडिट", callback_data="paper_list")],
+        [InlineKeyboardButton("➕ जुना प्रश्न जोडण्याचा पर्याय", callback_data="add")],
         [InlineKeyboardButton("📚 प्रश्न संख्या", callback_data="count"),
          InlineKeyboardButton("📋 प्रश्न यादी", callback_data="list")],
         [InlineKeyboardButton("✏️ प्रश्न एडिट", callback_data="edit"),
@@ -181,10 +213,12 @@ def admin_markup():
         [InlineKeyboardButton("🕒 एकूण वेळ (मिनिटे)", callback_data="set_total")],
         [InlineKeyboardButton("⏱️ किमान सबमिशन वेळ (मिनिटे)", callback_data="set_min_submit")],
         [InlineKeyboardButton("⚙️ सेटिंग पाहा", callback_data="settings")],
-        [InlineKeyboardButton("🚀 परीक्षा सुरू", callback_data="start_exam")],
+        [InlineKeyboardButton("🚀 निवडलेली प्रश्नपत्रिका सुरू", callback_data="paper_start")],
+        [InlineKeyboardButton("🚀 जुनी प्रश्नसंच परीक्षा सुरू", callback_data="start_exam")],
         [InlineKeyboardButton("⛔ परीक्षा बंद", callback_data="stop_exam")],
         [InlineKeyboardButton("📨 सर्व विद्यार्थ्यांची टेस्ट सबमिट", callback_data="admin_submit_exam")],
         [InlineKeyboardButton("🏆 ताज्या परीक्षेचा निकाल", callback_data="results")],
+        [InlineKeyboardButton("📄 प्रश्नपत्रिकेनुसार निकाल", callback_data="paper_results")],
         [InlineKeyboardButton("📊 संपूर्ण टेस्ट डॅशबोर्ड", callback_data="dashboard")],
     ]
     return InlineKeyboardMarkup(rows)
@@ -270,6 +304,11 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """, (data["question"], data["a"], data["b"], data["c"], data["d"],
                   correct, text_value))
             msg = "✅ प्रश्न सेव्ह झाला."
+        paper_id = context.user_data.get("paper_id")
+        if paper_id and not context.user_data.get("edit_id"):
+            qid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+            pos = con.execute("SELECT COALESCE(MAX(position),-1)+1 FROM paper_questions WHERE paper_id=?", (paper_id,)).fetchone()[0]
+            con.execute("INSERT OR IGNORE INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)", (paper_id, qid, pos))
         con.commit()
         con.close()
         if context.user_data.get("edit_id"):
@@ -277,8 +316,98 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(msg)
         else:
             context.user_data.clear()
-            context.user_data.update({"mode": "add", "stage": 0, "data": {}})
+            next_data = {"mode": "add", "stage": 0, "data": {}}
+            if paper_id:
+                next_data["paper_id"] = paper_id
+            context.user_data.update(next_data)
             await update.message.reply_text(msg + "\nआता पुढील प्रश्न लिहा:")
+        return
+
+    paper_edit_modes = {
+        "paper_edit_name": "name",
+        "paper_edit_date": "exam_date",
+        "paper_edit_count": "question_count",
+        "paper_edit_minutes": "total_minutes"
+    }
+    if mode in paper_edit_modes:
+        paper_id = context.user_data.get("paper_id")
+        key = paper_edit_modes[mode]
+        if key == "exam_date":
+            import datetime
+            try:
+                datetime.date.fromisoformat(text_value)
+            except ValueError:
+                await update.message.reply_text("तारीख YYYY-MM-DD स्वरूपात द्या.")
+                return
+            value = text_value
+        elif key in ("question_count", "total_minutes"):
+            try:
+                value = int(text_value)
+                if value < 1: raise ValueError
+            except ValueError:
+                await update.message.reply_text("1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
+                return
+        else:
+            value = text_value
+        con = db()
+        con.execute(f"UPDATE papers SET {key}=? WHERE paper_id=?", (value, paper_id))
+        con.commit(); con.close()
+        sequence = {"paper_edit_name": ("paper_edit_date", "नवीन तारीख YYYY-MM-DD मध्ये द्या:"),
+                    "paper_edit_date": ("paper_edit_count", "नवीन प्रश्नसंख्या द्या:"),
+                    "paper_edit_count": ("paper_edit_minutes", "नवीन एकूण वेळ (मिनिटे) द्या:")}
+        if mode in sequence:
+            next_mode, prompt = sequence[mode]
+            context.user_data["mode"] = next_mode
+            await update.message.reply_text("सेव्ह झाले. " + prompt)
+        else:
+            context.user_data.clear()
+            await update.message.reply_text("✅ प्रश्नपत्रिकेची सर्व माहिती अपडेट झाली.")
+        return
+
+    paper_modes = {
+        "paper_name": ("name", "प्रश्नपत्रिकेचे नाव"),
+        "paper_date": ("exam_date", "तारीख (YYYY-MM-DD)"),
+        "paper_count": ("question_count", "या पेपरमधील प्रश्नसंख्या"),
+        "paper_minutes": ("total_minutes", "या पेपरचा एकूण वेळ (मिनिटे)")
+    }
+    if mode in paper_modes:
+        key, label = paper_modes[mode]
+        if mode == "paper_count" or mode == "paper_minutes":
+            try:
+                value = int(text_value)
+                if value < 1:
+                    raise ValueError
+            except ValueError:
+                await update.message.reply_text("कृपया 1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
+                return
+            context.user_data.setdefault("paper_data", {})[key] = value
+        elif mode == "paper_date":
+            import datetime
+            try:
+                datetime.date.fromisoformat(text_value)
+            except ValueError:
+                await update.message.reply_text("तारीख YYYY-MM-DD या स्वरूपात द्या. उदाहरण: 2027-01-15")
+                return
+            context.user_data.setdefault("paper_data", {})[key] = text_value
+        else:
+            context.user_data.setdefault("paper_data", {})[key] = text_value
+        next_mode = {"paper_name":"paper_date", "paper_date":"paper_count", "paper_count":"paper_minutes"}.get(mode)
+        if next_mode:
+            context.user_data["mode"] = next_mode
+            prompts = {"paper_date":"पेपरची तारीख YYYY-MM-DD मध्ये द्या:", "paper_count":"या पेपरमध्ये किती प्रश्न असतील?", "paper_minutes":"परीक्षेचा एकूण वेळ किती मिनिटे?"}
+            await update.message.reply_text(prompts[next_mode])
+        else:
+            data = context.user_data["paper_data"]
+            con = db()
+            cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes) VALUES(?,?,?,?)", (data["name"], data["exam_date"], data["question_count"], data["total_minutes"]))
+            paper_id = cur.lastrowid
+            con.commit(); con.close()
+            context.user_data.clear()
+            await update.message.reply_text(
+                f"✅ प्रश्नपत्रिका सेव्ह झाली.\nID: {paper_id}\nनाव: {data['name']}\n"
+                f"तारीख: {data['exam_date']}\nप्रश्न: {data['question_count']}\n"
+                f"वेळ: {data['total_minutes']} मिनिटे\n\nआता 'प्रश्नपत्रिकेत प्रश्न जोडा' बटण वापरा."
+            )
         return
 
     setting_modes = {
@@ -414,15 +543,23 @@ async def finalize_question(q, context, explanation=""):
         """, (data["question"], data["a"], data["b"], data["c"], data["d"],
               data["correct"], explanation))
         msg = "✅ प्रश्न सेव्ह झाला."
+    if context.user_data.get("paper_id") and not context.user_data.get("edit_id"):
+        qid = con.execute("SELECT last_insert_rowid()").fetchone()[0]
+        pos = con.execute("SELECT COALESCE(MAX(position),-1)+1 FROM paper_questions WHERE paper_id=?", (context.user_data["paper_id"],)).fetchone()[0]
+        con.execute("INSERT OR IGNORE INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)", (context.user_data["paper_id"], qid, pos))
     con.commit()
     con.close()
     is_edit = bool(context.user_data.get("edit_id"))
+    paper_id = context.user_data.get("paper_id")
     context.user_data.clear()
     await q.answer("सेव्ह झाले.")
     if is_edit:
         await q.message.reply_text(msg)
     else:
-        context.user_data.update({"mode": "add", "stage": 0, "data": {}})
+        next_data = {"mode": "add", "stage": 0, "data": {}}
+        if paper_id:
+            next_data["paper_id"] = paper_id
+        context.user_data.update(next_data)
         await q.message.reply_text(msg + "\nआता पुढील प्रश्न लिहा:")
 
 
@@ -433,8 +570,19 @@ async def start_exam(q, context):
         await q.answer("परीक्षा आधीच सुरू आहे.", show_alert=True)
         return
 
-    count = int(get_setting("question_count"))
-    minutes = int(get_setting("total_minutes"))
+    paper_id = context.user_data.pop("selected_paper_id", None)
+    if paper_id:
+        con = db()
+        paper = con.execute("SELECT question_count,total_minutes FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+        if not paper:
+            con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
+        count, minutes = paper
+        questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
+        con.close()
+    else:
+        count = int(get_setting("question_count"))
+        minutes = int(get_setting("total_minutes"))
+        questions = None
     min_submit_minutes = int(get_setting("min_submit_minutes"))
     if min_submit_minutes > minutes:
         await q.answer(
@@ -443,13 +591,14 @@ async def start_exam(q, context):
         )
         return
 
-    con = db()
-    questions = con.execute(
-        "SELECT id,question,a,b,c,d,correct FROM questions ORDER BY id"
-    ).fetchall()
+    if questions is None:
+        con = db()
+        questions = con.execute(
+            "SELECT id,question,a,b,c,d,correct FROM questions ORDER BY id"
+        ).fetchall()
+        con.close()
 
     if count > len(questions):
-        con.close()
         await q.answer(
             f"फक्त {len(questions)} प्रश्न उपलब्ध आहेत.",
             show_alert=True
@@ -458,10 +607,11 @@ async def start_exam(q, context):
 
     selected = random.sample(questions, count)
     exam_id = uuid.uuid4().hex
+    con = db()
     con.execute("""
-        INSERT INTO exams(exam_id,question_count,total_minutes,status)
-        VALUES(?,?,?,?)
-    """, (exam_id, count, minutes, "active"))
+        INSERT INTO exams(exam_id,question_count,total_minutes,status,paper_id)
+        VALUES(?,?,?,?,?)
+    """, (exam_id, count, minutes, "active", paper_id))
 
     for pos, row in enumerate(selected):
         con.execute(
@@ -494,6 +644,9 @@ async def start_exam(q, context):
         "किमान 3 मिनिटांनंतर टेस्ट सबमिट करता येईल.\n\n"
         "सहभागी होण्यासाठी बॉटच्या वैयक्तिक Chat मध्ये /join पाठवा."
     )
+    me = await context.bot.get_me()
+    exam_link = f"https://t.me/{me.username}?start=exam_{exam_id}"
+    notice += f"\n\n🔗 या परीक्षेची स्वतंत्र लिंक: {exam_link}"
     await q.message.reply_text(notice)
     if CHANNEL_ID:
         try:
@@ -909,11 +1062,17 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- RESULTS ----------
-async def show_results(q):
+async def show_results(q, paper_id=None):
     con = db()
-    latest = con.execute(
-        "SELECT exam_id,question_count FROM exams ORDER BY started_at DESC LIMIT 1"
-    ).fetchone()
+    if paper_id is None:
+        latest = con.execute(
+            "SELECT exam_id,question_count FROM exams ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    else:
+        latest = con.execute(
+            "SELECT exam_id,question_count FROM exams WHERE paper_id=? ORDER BY started_at DESC LIMIT 1",
+            (paper_id,)
+        ).fetchone()
 
     if not latest:
         con.close()
@@ -1038,6 +1197,35 @@ async def show_dashboard(q):
     con.close()
 
 
+async def paper_buttons(q, action):
+    con = db()
+    rows = con.execute("SELECT paper_id,name,exam_date,question_count,total_minutes FROM papers ORDER BY exam_date,paper_id").fetchall()
+    con.close()
+    await q.answer()
+    if not rows:
+        await q.message.reply_text("अजून प्रश्नपत्रिका तयार नाही. आधी 'नवीन प्रश्नपत्रिका तयार करा' निवडा.")
+        return
+    buttons = []
+    for pid, name, date, count, minutes in rows:
+        buttons.append([InlineKeyboardButton(f"{date} | {name} ({count} प्रश्न, {minutes} मि.)", callback_data=f"{action}:{pid}")])
+    await q.message.reply_text("प्रश्नपत्रिका निवडा:", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def show_paper_list(q):
+    con = db()
+    rows = con.execute("SELECT p.paper_id,p.name,p.exam_date,p.question_count,p.total_minutes,COUNT(pq.question_id) FROM papers p LEFT JOIN paper_questions pq ON pq.paper_id=p.paper_id GROUP BY p.paper_id ORDER BY p.exam_date,p.paper_id").fetchall()
+    con.close(); await q.answer()
+    if not rows:
+        await q.message.reply_text("अजून प्रश्नपत्रिका नाहीत."); return
+    for pid,name,date,count,minutes,added in rows:
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ या पेपरची माहिती एडिट", callback_data=f"paperedit:{pid}")]])
+        await q.message.reply_text(
+            f"📄 ID: {pid}\n{name}\nतारीख: {date}\nप्रश्नसंख्या: {count}\n"
+            f"वेळ: {minutes} मिनिटे\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
+            reply_markup=keyboard
+        )
+
+
 # ---------- CALLBACK ROUTER ----------
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -1055,7 +1243,41 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("Admin परवानगी आवश्यक.", show_alert=True)
         return
 
-    if data == "add":
+    if data == "paper_create":
+        context.user_data.clear(); context.user_data.update({"mode":"paper_name", "paper_data":{}})
+        await q.answer(); await q.message.reply_text("प्रश्नपत्रिकेचे नाव लिहा:")
+
+    elif data == "paper_add_questions":
+        await paper_buttons(q, "paperadd")
+
+    elif data.startswith("paperadd:"):
+        paper_id = int(data.split(":")[1])
+        con = db(); row = con.execute("SELECT name,question_count,(SELECT COUNT(*) FROM paper_questions WHERE paper_id=?) FROM papers WHERE paper_id=?", (paper_id,paper_id)).fetchone(); con.close()
+        if not row:
+            await q.answer("पेपर सापडला नाही.", show_alert=True); return
+        if row[2] >= row[1]:
+            await q.answer("या पेपरमध्ये सर्व प्रश्न जोडले आहेत.", show_alert=True); return
+        context.user_data.clear(); context.user_data.update({"mode":"add", "stage":0, "data":{}, "paper_id":paper_id})
+        await q.answer(); await q.message.reply_text(f"'{row[0]}' मध्ये प्रश्न जोडा. प्रश्न लिहा:")
+
+    elif data == "paper_list":
+        await show_paper_list(q)
+
+    elif data.startswith("paperedit:"):
+        paper_id = int(data.split(":")[1])
+        context.user_data.clear()
+        context.user_data.update({"paper_id": paper_id, "mode": "paper_edit_name"})
+        await q.answer()
+        await q.message.reply_text("नवीन पेपर नाव लिहा:")
+
+    elif data == "paper_start":
+        await paper_buttons(q, "paperstart")
+
+    elif data.startswith("paperstart:"):
+        context.user_data["selected_paper_id"] = int(data.split(":")[1])
+        await start_exam(q, context)
+
+    elif data == "add":
         await begin_question(q, context, "add")
 
     elif data == "edit":
@@ -1103,6 +1325,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "results":
         await show_results(q)
+
+    elif data == "paper_results":
+        await paper_buttons(q, "paperresult")
+
+    elif data.startswith("paperresult:"):
+        await show_results(q, int(data.split(":")[1]))
 
     elif data == "dashboard":
         await show_dashboard(q)
