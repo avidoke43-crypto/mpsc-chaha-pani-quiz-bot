@@ -562,7 +562,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     con.execute("""
         INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,NULL)
+        VALUES(?,?,?,?,?,?,?)
     """, (exam_id, user.id, user.full_name, 0, 0, 0, None))
     con.commit()
     con.close()
@@ -623,7 +623,9 @@ async def run_student(application, uid, exam_id):
             p["event"].clear()
             p["answer"] = None
             await send_current_question(application, uid, p)
-                        try:
+
+            remaining = active_exam["deadline"] - time.monotonic()
+            try:
                 await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
             except asyncio.TimeoutError:
                 break
