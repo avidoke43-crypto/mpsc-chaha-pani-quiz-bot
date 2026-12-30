@@ -1492,29 +1492,38 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("papershare:"):
         paper_id = int(data.split(":")[1])
-        await q.answer()
-        # The share message must point to the actual scheduled exam ID, not the
-        # paper database ID. Students receive only one button: Start Test.
-        # Admin may share the announcement at any time after scheduling,
-        # including before the exam start time and after a Railway restart.
-        # Restore the exact scheduled exam belonging to this paper.
-        if not active_exam or active_exam.get("paper_id") != paper_id:
+        # Admin may share at any time. If this paper has not yet been scheduled,
+        # create its scheduled exam now using the saved Start Time, duration and
+        # Join Window. The student deep link is then valid immediately, but the
+        # join handler still enforces the scheduled start and join deadline.
+        exam_found = False
+        if active_exam and active_exam.get("active") and active_exam.get("paper_id") == paper_id:
+            exam_found = True
+        if not exam_found:
             con = db()
             exam_row = con.execute(
-                "SELECT exam_id FROM exams WHERE paper_id=? AND status IN ('scheduled','active') ORDER BY started_at DESC LIMIT 1",
+                "SELECT exam_id FROM exams WHERE paper_id=? AND status IN ('scheduled','active') ORDER BY rowid DESC LIMIT 1",
                 (paper_id,)
             ).fetchone()
             con.close()
             if exam_row:
-                restore_scheduled_exam(exam_row[0])
-                if active_exam and active_exam.get("paper_id") == paper_id:
+                restored = restore_scheduled_exam(exam_row[0])
+                exam_found = bool(restored and restored.get("paper_id") == paper_id)
+                if exam_found:
                     global monitor_task
                     if monitor_task is None or monitor_task.done():
                         monitor_task = asyncio.create_task(
                             exam_monitor(context.application, active_exam["id"])
                         )
-        if not active_exam or not active_exam.get("active") or active_exam.get("paper_id") != paper_id:
-            await q.message.reply_text("या प्रश्नपत्रिकेची शेड्यूल केलेली परीक्षा सापडली नाही. आधी परीक्षा शेड्यूल करा.")
+        if not exam_found:
+            # Reuse the normal scheduling routine so question selection,
+            # shuffle, timing and database records remain consistent.
+            context.user_data["selected_paper_id"] = paper_id
+            await start_exam(q, context)
+            exam_found = bool(active_exam and active_exam.get("active") and active_exam.get("paper_id") == paper_id)
+        else:
+            await q.answer()
+        if not exam_found:
             return
         me = await context.bot.get_me()
         link = f"https://t.me/{me.username}?start=exam_{active_exam['id']}"
