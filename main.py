@@ -157,6 +157,16 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Admin परवानगी नाही.")
+        return
+    context.user_data.clear()
+    await update.message.reply_text(
+        "प्रश्न तयार करण्याची प्रक्रिया थांबवली. Admin Panel साठी /admin पाठवा."
+    )
+
+
 # ---------- ADMIN PANEL ----------
 def admin_markup():
     rows = [
@@ -347,9 +357,24 @@ async def save_question(q, context):
         msg = "✅ प्रश्न अपडेट झाला."
     con.commit()
     con.close()
-    context.user_data.clear()
     await q.answer("सेव्ह झाले.")
-    await q.message.reply_text(msg)
+
+    if mode == "add":
+        # Keep the add-question flow active so the next question can be entered
+        # immediately without pressing the admin panel button again.
+        context.user_data.clear()
+        context.user_data.update({
+            "mode": "add",
+            "stage": 0,
+            "data": {}
+        })
+        await q.message.reply_text(
+            "✅ प्रश्न सेव्ह झाला.\n\n"
+            "आता पुढील प्रश्न लिहा:"
+        )
+    else:
+        context.user_data.clear()
+        await q.message.reply_text(msg)
 
 
 # ---------- EXAM START / STOP ----------
@@ -610,13 +635,13 @@ async def run_student(application, uid, exam_id):
             try:
                 await application.bot.edit_message_reply_markup(
                     chat_id=uid, message_id=p["message_id"], reply_markup=None
-                )
+                    
             except Exception:
                 pass
 
             p["index"] += 1
 
-        # If all questions are answered, allow submission only after 3 minutes.
+        # सर्व प्रश्न पूर्ण झाल्यानंतर सबमिशन
         if p["index"] >= count and active_exam and active_exam["id"] == exam_id and active_exam["active"]:
             await application.bot.send_message(
                 uid,
@@ -628,8 +653,7 @@ async def run_student(application, uid, exam_id):
                 ]])
             )
             p["event"].clear()
-            remaining = active_exam["deadline"] - time.mo
-            
+            remaining = active_exam["deadline"] - time.monotonic()
             try:
                 await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
             except asyncio.TimeoutError:
@@ -637,6 +661,7 @@ async def run_student(application, uid, exam_id):
 
         elapsed = max(0.0, time.monotonic() - p["started"])
         completed = int(p["submitted"] and p["index"] >= count)
+
         con = db()
         con.execute("""
             UPDATE results
@@ -702,7 +727,11 @@ async def answer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    uid = int(q.data.split(":")[1])
+    try:
+        uid = int(q.data.split(":")[1])
+    except Exception:
+        await q.answer("अवैध विनंती.", show_alert=True)
+        return
 
     if q.from_user.id != uid:
         await q.answer("हे बटण तुमच्यासाठी नाही.", show_alert=True)
@@ -870,6 +899,7 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("join", join_exam))
 
@@ -885,3 +915,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+                )
+        
