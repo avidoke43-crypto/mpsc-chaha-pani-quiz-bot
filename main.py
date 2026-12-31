@@ -799,7 +799,17 @@ async def start_exam(q, context):
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start=exam_{exam_id}"
     await q.answer()
-    await q.message.reply_text(f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nलिंक (Start Time नंतर Join Window मध्येच प्रवेश):\n{link}")
+    await q.message.reply_text(
+        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\n"
+        f"Start Time: {start_time}\n"
+        f"कालावधी: {minutes} मिनिटे\n"
+        f"Join Window: {join_secs} सेकंद\n\n"
+        "ही प्रश्नपत्रिका शेअर करण्यासाठी खालील बटण असलेला मेसेज फॉरवर्ड करा. "
+        "विद्यार्थ्यांना Start Time नंतर Join Window मध्येच प्रवेश मिळेल.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🚀 Start Test", url=link)
+        ]])
+    )
     if CHANNEL_ID:
         try:
             await context.bot.send_message(
