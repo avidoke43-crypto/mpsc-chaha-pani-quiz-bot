@@ -23,6 +23,14 @@ ADMIN_IDS = {
     int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip()
 }
+
+
+def is_admin(user_id: int) -> bool:
+    """Return whether a Telegram user ID is configured as an administrator."""
+    try:
+        return int(user_id) in ADMIN_IDS
+    except (TypeError, ValueError):
+        return False
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 logging.basicConfig(
