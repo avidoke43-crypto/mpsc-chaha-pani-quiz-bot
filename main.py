@@ -938,18 +938,11 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "started": time.monotonic(),
         "submitted": False
     }
-    # Send the encouragement message first; the first question follows immediately.
-    await update.message.reply_text(
-        "🌟 MPSC Chaha Pani कडून तुम्हाला परीक्षेसाठी खूप खूप शुभेच्छा!\n\n"
-        "💪 आत्मविश्वासाने आणि शांतपणे प्रश्न सोडवा.\n"
-        "🎯 All the Best!"
-    )
+    participants[user.id]["timer_task"] = asyncio.create_task(student_timer(context.application, user.id, participants[user.id], exam_id))
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
-    participants[user.id]["timer_task"] = asyncio.create_task(
-        student_timer(context.application, user.id, participants[user.id], exam_id)
-    )
+    await update.message.reply_text("✅ परीक्षा सुरू होत आहे. शुभेच्छा!")
 
 
 async def send_current_question(application, uid, p):
@@ -1161,12 +1154,6 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
         pass
-
-    await q.message.reply_text(
-        "🎉 Congratulations! अभिनंदन!\n\n"
-        "तुम्ही तुमची टेस्ट यशस्वीरीत्या सबमिट केली आहे.\n"
-        "तुमच्या मेहनतीला सलाम! निकाल आणि उत्तरांचा आढावा परीक्षेनंतर पाठवला जाईल. ❤️"
-    )
 
 
 # ---------- RESULTS ----------
