@@ -10,7 +10,10 @@ import uuid
 import datetime
 import json
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, BotCommandScopeChat
+)
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters
@@ -1030,7 +1033,6 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
     con.commit()
     con.close()
     await update.message.reply_text("🎯 All the Best!\n\nतुमची परीक्षा सुरू होत आहे. आत्मविश्वासाने प्रत्येक प्रश्न सोडवा. शुभेच्छा! ❤️")
-    participants[user.id]["timer_task"] = asyncio.create_task(student_timer(context.application, user.id, participants[user.id], exam_id))
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
@@ -1057,25 +1059,6 @@ async def send_current_question(application, uid, p):
         reply_markup=InlineKeyboardMarkup(keyboard), protect_content=True
     )
     p["message_id"] = msg.message_id
-
-
-async def student_timer(application, uid, p, exam_id):
-    """Show a live countdown of the full exam duration in the student's private chat."""
-    try:
-        msg = await application.bot.send_message(uid, "⏳ उरलेला वेळ मोजत आहे...", protect_content=True)
-        p["timer_message_id"] = msg.message_id
-        while active_exam and active_exam.get("id") == exam_id and active_exam.get("active") and not p.get("submitted"):
-            remaining = max(0, int(active_exam["deadline"] - time.time() + 0.999))
-            mins, secs = divmod(remaining, 60)
-            try:
-                await application.bot.edit_message_text(chat_id=uid, message_id=msg.message_id, text=f"⏳ परीक्षेसाठी उरलेला वेळ: {mins:02d}:{secs:02d}")
-            except Exception:
-                pass
-            if remaining <= 0:
-                break
-            await asyncio.sleep(1)
-    except Exception:
-        log.exception("Student timer failed: %s", uid)
 
 
 async def run_student(application, uid, exam_id):
@@ -1661,9 +1644,6 @@ async def restore_running_exam(application):
             }
             participants[int(uid)] = p
             if not p["submitted"]:
-                p["timer_task"] = asyncio.create_task(
-                    student_timer(application, int(uid), p, exam_id)
-                )
                 student_tasks[int(uid)] = asyncio.create_task(
                     run_student(application, int(uid), exam_id)
                 )
@@ -1682,7 +1662,38 @@ def main():
         raise RuntimeError("Railway मध्ये ADMIN_IDS सेट करा.")
 
     init_db()
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(restore_running_exam).build()
+    async def post_init_setup(application):
+        # Restore any running exam first, then publish role-specific command menus.
+        await restore_running_exam(application)
+
+        student_commands = [
+            BotCommand("start", "बॉट सुरू करा"),
+            BotCommand("help", "मदत व सूचना"),
+            BotCommand("join", "टेस्टमध्ये सहभागी व्हा"),
+            BotCommand("cancel", "सध्याची कृती रद्द करा"),
+        ]
+        admin_commands = student_commands + [
+            BotCommand("admin", "Admin Dashboard उघडा"),
+            BotCommand("newpaper", "नवीन प्रश्नपत्रिका"),
+            BotCommand("addquestion", "नवीन प्रश्न जोडा"),
+            BotCommand("papers", "प्रश्नपत्रिका व्यवस्थापन"),
+            BotCommand("startexam", "टेस्ट सुरू करा"),
+            BotCommand("stopexam", "टेस्ट थांबवा"),
+            BotCommand("results", "निकाल व रँकिंग"),
+            BotCommand("dashboard", "Admin Dashboard"),
+            BotCommand("settings", "टेस्ट सेटिंग्ज"),
+        ]
+
+        # Regular users see only student commands.
+        await application.bot.set_my_commands(student_commands)
+        # Each configured admin sees the additional admin commands in their own chat.
+        for admin_id in ADMIN_IDS:
+            await application.bot.set_my_commands(
+                admin_commands,
+                scope=BotCommandScopeChat(chat_id=admin_id),
+            )
+
+    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init_setup).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
