@@ -99,6 +99,7 @@ def init_db():
         exam_id TEXT NOT NULL,
         user_id INTEGER NOT NULL,
         name TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
         score INTEGER DEFAULT 0,
         attempted INTEGER DEFAULT 0,
         completed INTEGER DEFAULT 0,
@@ -152,6 +153,8 @@ def init_db():
     }
     if "elapsed_seconds" not in result_columns:
         con.execute("ALTER TABLE results ADD COLUMN elapsed_seconds REAL")
+    if "username" not in result_columns:
+        con.execute("ALTER TABLE results ADD COLUMN username TEXT NOT NULL DEFAULT ''")
 
     answer_columns = {
         row[1] for row in con.execute("PRAGMA table_info(exam_answers)").fetchall()
@@ -781,7 +784,7 @@ async def start_exam(q, context):
     if not paper:
         con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
     name, count, minutes, join_secs, start_time = paper
-    questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
+    questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct,q.subject FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
     con.close()
     if len(questions) != count:
         await q.answer(f"या पेपरमध्ये {count} प्रश्न आवश्यक; सध्या {len(questions)} जोडले आहेत.", show_alert=True); return
@@ -938,14 +941,23 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     con.execute("""
-        INSERT INTO results(exam_id,user_id,name,score,attempted,completed,elapsed_seconds)
-        VALUES(?,?,?,?,?,?,NULL)
-    """, (exam_id, user.id, user.full_name, 0, 0, 0))
+        INSERT INTO results(exam_id,user_id,name,username,score,attempted,completed,elapsed_seconds)
+        VALUES(?,?,?,?,?,?,?,NULL)
+    """, (exam_id, user.id, user.full_name, user.username or "", 0, 0, 0))
     con.commit()
     con.close()
 
-    personal = list(active_exam["questions"])
-    random.shuffle(personal)
+    # Keep questions grouped by subject, but shuffle the order within each subject
+    # separately for every student.
+    subject_groups = {}
+    for question_row in active_exam["questions"]:
+        subject = question_row[7] if len(question_row) > 7 else "सामान्य"
+        subject_groups.setdefault(subject, []).append(question_row)
+    personal = []
+    for subject_questions in subject_groups.values():
+        shuffled_group = list(subject_questions)
+        random.shuffle(shuffled_group)
+        personal.extend(shuffled_group)
     participants[user.id] = {
         "name": user.full_name,
         "questions": personal,
@@ -967,7 +979,7 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def send_current_question(application, uid, p):
-    qid, question, a, b, c, d, correct = p["questions"][p["index"]]
+    qid, question, a, b, c, d, correct, *_ = p["questions"][p["index"]]
     options = [(a, 0), (b, 1), (c, 2), (d, 3)]
     random.shuffle(options)
     p["options"] = options
@@ -1022,7 +1034,7 @@ async def run_student(application, uid, exam_id):
             try: await asyncio.wait_for(p["event"].wait(), timeout=max(0, remaining))
             except asyncio.TimeoutError: break
             if p.get("submitted"): break
-            qid, _, _, _, _, _, correct = p["questions"][p["index"]]
+            qid, _, _, _, _, _, correct, *_ = p["questions"][p["index"]]
             selected_original = -1
             is_correct = 0
             if p.get("answer") is not None:
@@ -1198,7 +1210,7 @@ async def show_results(q, paper_id=None):
 
     exam_id, total = latest
     rows = con.execute("""
-        SELECT name,score,attempted,elapsed_seconds,completed
+        SELECT name,username,score,attempted,elapsed_seconds,completed
         FROM results WHERE exam_id=?
         ORDER BY score DESC,
                  CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END ASC,
@@ -1215,7 +1227,8 @@ async def show_results(q, paper_id=None):
 
     output = f"🏆 MPSC Chaha Pani निकाल\nएकूण प्रश्न: {total}\n\n"
 
-    for rank, (name, score, attempted, elapsed, completed) in enumerate(rows, 1):
+    for rank, (name, username, score, attempted, elapsed, completed) in enumerate(rows, 1):
+        display_name = f"@{username}" if username else name
         if elapsed is None:
             time_text = "वेळ नोंद नाही"
         else:
@@ -1225,7 +1238,7 @@ async def show_results(q, paper_id=None):
         state = "सबमिट" if completed else "अपूर्ण"
 
         output += (
-            f"{rank}. {name}\n"
+            f"{rank}. {display_name}\n"
             f"गुण: {float(score):.2f}/{total} | उत्तर दिले: {attempted}\n"
             f"वेळ: {time_text} | स्थिती: {state}\n\n"
         )
@@ -1268,20 +1281,21 @@ async def show_dashboard(q):
     await q.message.reply_text(summary)
 
     students = con.execute("""
-        SELECT user_id,name,score,attempted,elapsed_seconds,completed
+        SELECT user_id,name,username,score,attempted,elapsed_seconds,completed
         FROM results WHERE exam_id=?
         ORDER BY score DESC,
                  CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END,
                  name COLLATE NOCASE
     """, (exam_id,)).fetchall()
 
-    for rank, (user_id, name, score, attempted, elapsed, completed) in enumerate(students, 1):
+    for rank, (user_id, name, username, score, attempted, elapsed, completed) in enumerate(students, 1):
+        display_name = f"@{username}" if username else name
         elapsed_text = "नोंद नाही" if elapsed is None else (
             f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
         )
         status_text = "सबमिट" if completed else "अपूर्ण"
         lines = [
-            f"🏅 रँक: {rank} — {name}",
+            f"🏅 रँक: {rank} — {display_name}",
             f"गुण: {float(score):.2f}/{total_questions} | सोडवलेले: {attempted}/{total_questions}",
             f"एकूण वेळ: {elapsed_text} | स्थिती: {status_text}",
         ]
