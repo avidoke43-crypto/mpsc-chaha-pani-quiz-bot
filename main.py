@@ -68,7 +68,6 @@ def init_db():
         total_minutes INTEGER NOT NULL,
         join_window_seconds INTEGER NOT NULL DEFAULT 60,
         start_time TEXT NOT NULL DEFAULT '00:00',
-        end_time TEXT NOT NULL DEFAULT '00:15',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -123,16 +122,6 @@ def init_db():
         con.execute("ALTER TABLE papers ADD COLUMN join_window_seconds INTEGER NOT NULL DEFAULT 60")
     if "start_time" not in paper_columns:
         con.execute("ALTER TABLE papers ADD COLUMN start_time TEXT NOT NULL DEFAULT '00:00'")
-    if "end_time" not in paper_columns:
-        con.execute("ALTER TABLE papers ADD COLUMN end_time TEXT NOT NULL DEFAULT '00:15'")
-    # Keep legacy papers' end time consistent with their existing start time and duration.
-    for pid, start_value, duration in con.execute("SELECT paper_id,start_time,total_minutes FROM papers WHERE end_time='00:15'").fetchall():
-        try:
-            base = datetime.datetime.strptime(start_value, "%H:%M")
-            end_value = (base + datetime.timedelta(minutes=int(duration))).strftime("%H:%M")
-            con.execute("UPDATE papers SET end_time=? WHERE paper_id=?", (end_value, pid))
-        except (ValueError, TypeError):
-            pass
 
     question_columns = {
         row[1] for row in con.execute("PRAGMA table_info(questions)").fetchall()
@@ -438,62 +427,129 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper_edit_modes = {
         "paper_edit_name": "name",
         "paper_edit_start": "start_time",
-        "paper_edit_end": "end_time",
+        "paper_edit_minutes": "total_minutes",
         "paper_edit_join": "join_window_seconds"
     }
     if mode in paper_edit_modes:
         paper_id = context.user_data.get("paper_id")
         key = paper_edit_modes[mode]
-        if key in ("start_time", "end_time"):
+        if key == "start_time":
             try:
                 value = parse_start_time(text_value)
             except ValueError:
-                await update.message.reply_text("वेळ 11:00 AM किंवा 23:00 स्वरूपात द्या.")
+                await update.message.reply_text("वेळ 11:00 AM किंवा 23:00 स्वरूपात द्या. उदा. 11:00 AM")
                 return
-        elif key == "join_window_seconds":
+        elif key in ("question_count", "total_minutes", "join_window_seconds"):
             try:
                 value = int(text_value)
-                if value < 0:
-                    raise ValueError
+                if value < (0 if key == "join_window_seconds" else 1): raise ValueError
             except ValueError:
-                await update.message.reply_text("Join Window साठी 0 किंवा त्यापेक्षा मोठे सेकंद द्या.")
+                await update.message.reply_text("1 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
                 return
         else:
-            value = text_value.strip()
-            if not value:
-                await update.message.reply_text("प्रश्नपत्रिकेचे नाव रिकामे ठेवू नका.")
-                return
-
+            value = text_value
         con = db()
-        if key == "start_time":
-            row = con.execute("SELECT total_minutes FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
-            if not row:
-                con.close(); context.user_data.clear()
-                await update.message.reply_text("प्रश्नपत्रिका सापडली नाही."); return
-            duration = int(row[0])
-            base = datetime.datetime.strptime(value, "%H:%M")
-            end_value = (base + datetime.timedelta(minutes=duration)).strftime("%H:%M")
-            con.execute("UPDATE papers SET start_time=?,end_time=? WHERE paper_id=?", (value, end_value, paper_id))
-        elif key == "end_time":
-            row = con.execute("SELECT start_time FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
-            if not row:
-                con.close(); context.user_data.clear()
-                await update.message.reply_text("प्रश्नपत्रिका सापडली नाही."); return
-            start_value = datetime.datetime.strptime(row[0], "%H:%M")
-            end_value = datetime.datetime.strptime(value, "%H:%M")
-            duration = int((end_value - start_value).total_seconds() // 60)
-            if duration <= 0:
-                duration += 24 * 60
-            if duration < 1:
-                con.close()
-                await update.message.reply_text("End Time हा Start Time नंतरचा असावा.")
-                return
-            con.execute("UPDATE papers SET end_time=?,total_minutes=? WHERE paper_id=?", (value, duration, paper_id))
+        con.execute(f"UPDATE papers SET {key}=? WHERE paper_id=?", (value, paper_id))
+        con.commit(); con.close()
+        sequence = {"paper_edit_name": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
+                    "paper_edit_start": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
+                    "paper_edit_minutes": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
+        if mode in sequence:
+            next_mode, prompt = sequence[mode]
+            context.user_data["mode"] = next_mode
+            await update.message.reply_text("सेव्ह झाले. " + prompt)
         else:
-            con.execute(f"UPDATE papers SET {key}=? WHERE paper_id=?", (value, paper_id))
+            context.user_data.clear()
+            await update.message.reply_text("✅ प्रश्नपत्रिकेची सर्व माहिती अपडेट झाली.")
+        return
+
+    if mode == "paper_name":
+        if not text_value:
+            await update.message.reply_text("प्रश्नपत्रिकेचे नाव रिकामे ठेवू नका.")
+            return
+        context.user_data.setdefault("paper_data", {})["name"] = text_value
+        context.user_data["paper_data"]["exam_date"] = ""
+        context.user_data["paper_data"]["total_minutes"] = int(get_setting("total_minutes"))
+        context.user_data["mode"] = "paper_library_count"
+        context.user_data["current_subject"] = SUBJECTS[0]
+        context.user_data["paper_subject_counts"] = {}
+        await update.message.reply_text(
+            f"📚 प्रश्नपत्रिकेची विषयवार निवड सुरू.\n{SUBJECTS[0]} मधून किती प्रश्न घ्यायचे? आकडा लिहा.\n"
+            "प्रश्न लायब्ररीतून आपोआप निवडले जातील. 0 लिहिल्यास त्या विषयातून प्रश्न येणार नाहीत."
+        )
+        return
+
+    if mode == "paper_library_count":
+        try:
+            value = int(text_value)
+            if value < 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("0 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
+            return
+        subject = context.user_data["current_subject"]
+        context.user_data.setdefault("paper_subject_counts", {})[subject] = value
+        idx = SUBJECTS.index(subject) + 1
+        if idx < len(SUBJECTS):
+            nxt = SUBJECTS[idx]
+            context.user_data["current_subject"] = nxt
+            await update.message.reply_text(f"{nxt} मधून किती प्रश्न घ्यायचे? आकडा लिहा:")
+            return
+
+        counts = context.user_data.get("paper_subject_counts", {})
+        total = sum(counts.values())
+        if total < 1:
+            await update.message.reply_text("किमान एका विषयातून 1 प्रश्न निवडा.")
+            return
+        context.user_data["paper_data"]["question_count"] = total
+        context.user_data["mode"] = "paper_library_minutes"
+        await update.message.reply_text(f"एकूण {total} प्रश्न निवडले. या प्रश्नपत्रिकेचा कालावधी किती मिनिटे? (उदा. 10)")
+        return
+
+    if mode in ("paper_add_subject_count", "paper_replace_subject_count"):
+        try:
+            value = int(text_value)
+            if value < 0: raise ValueError
+        except ValueError:
+            await update.message.reply_text("0 किंवा त्यापेक्षा मोठी पूर्ण संख्या द्या.")
+            return
+        subject = context.user_data["current_subject"]
+        context.user_data.setdefault("paper_subject_counts", {})[subject] = value
+        idx = SUBJECTS.index(subject) + 1
+        if idx < len(SUBJECTS):
+            nxt = SUBJECTS[idx]
+            context.user_data["current_subject"] = nxt
+            await update.message.reply_text(f"{nxt} मधून किती प्रश्न जोडायचे? आकडा लिहा:")
+            return
+        counts = context.user_data["paper_subject_counts"]
+        total_add = sum(counts.values())
+        if total_add < 1:
+            await update.message.reply_text("किमान एका विषयातून 1 प्रश्न निवडा.")
+            return
+        paper_id = context.user_data["paper_id"]
+        action = context.user_data["paper_question_action"]
+        con=db(); selected=[]; shortages=[]
+        for subject, amount in counts.items():
+            if amount:
+                if action == "replace":
+                    rows=con.execute("SELECT id FROM questions WHERE subject=? AND (used=0 OR id IN (SELECT question_id FROM paper_questions WHERE paper_id=?)) ORDER BY RANDOM() LIMIT ?",(subject,paper_id,amount)).fetchall()
+                else:
+                    rows=con.execute("SELECT id FROM questions WHERE subject=? AND used=0 ORDER BY RANDOM() LIMIT ?",(subject,amount)).fetchall()
+                if len(rows)<amount: shortages.append(f"{subject}: मागितले {amount}, उपलब्ध {len(rows)}")
+                selected.extend(row[0] for row in rows)
+        if shortages:
+            con.close(); await update.message.reply_text("❌ पुरेसे प्रश्न उपलब्ध नाहीत:\n"+"\n".join(shortages)); return
+        if action == "replace":
+            con.execute("DELETE FROM paper_questions WHERE paper_id=?",(paper_id,))
+        start_pos=con.execute("SELECT COALESCE(MAX(position),-1)+1 FROM paper_questions WHERE paper_id=?",(paper_id,)).fetchone()[0]
+        for offset,qid in enumerate(selected):
+            con.execute("INSERT INTO paper_questions(paper_id,question_id,position) VALUES(?,?,?)",(paper_id,qid,start_pos+offset))
+            con.execute("UPDATE questions SET used=1 WHERE id=?",(qid,))
+        new_count=con.execute("SELECT COUNT(*) FROM paper_questions WHERE paper_id=?",(paper_id,)).fetchone()[0]
+        con.execute("UPDATE papers SET question_count=? WHERE paper_id=?",(new_count,paper_id))
         con.commit(); con.close()
         context.user_data.clear()
-        await update.message.reply_text("✅ प्रश्नपत्रिकेची माहिती अपडेट झाली.")
+        await update.message.reply_text(f"✅ प्रश्नपत्रिकेतील विषयवार प्रश्न {'बदलले' if action == 'replace' else 'जोडले'}.\nआता एकूण प्रश्न: {new_count}")
         return
 
     if mode == "paper_library_minutes":
@@ -543,8 +599,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             con.close()
             await update.message.reply_text("❌ लायब्ररीत पुरेसे उपलब्ध प्रश्न नाहीत:\n" + "\n".join(shortages) + "\nप्रश्न वाढवा किंवा संख्या कमी करा.")
             return
-        end_time = (datetime.datetime.strptime(start_time, "%H:%M") + datetime.timedelta(minutes=data["total_minutes"])).strftime("%H:%M")
-        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time,end_time) VALUES(?,?,?,?,?,?,?)", (data["name"], "", total, data["total_minutes"], join_secs, start_time, end_time))
+        cur = con.execute("INSERT INTO papers(name,exam_date,question_count,total_minutes,join_window_seconds,start_time) VALUES(?,?,?,?,?,?)", (data["name"], "", total, data["total_minutes"], join_secs, start_time))
         paper_id = cur.lastrowid
         random.shuffle(selected)
         for pos, (_, qid) in enumerate(selected):
@@ -555,7 +610,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear()
         await update.message.reply_text(
             f"✅ प्रश्नपत्रिका लायब्ररीतून तयार झाली!\nID: {paper_id}\nनाव: {data['name']}\n"
-            f"एकूण प्रश्न: {total}\nपरीक्षेचा कालावधी: {data['total_minutes']} मिनिटे\nStart Time: {start_time}\nEnd Time: {end_time}\nJoin Window: {join_secs} सेकंद\n\n"
+            f"एकूण प्रश्न: {total}\nपरीक्षेचा कालावधी: {data['total_minutes']} मिनिटे\nStart Time: {start_time}\nJoin Window: {join_secs} सेकंद\n\n"
             f"विषयनिहाय निवड:\n{summary}\n\nप्रश्न आपोआप या पेपरमध्ये जोडले आहेत."
         )
         return
@@ -725,10 +780,10 @@ async def start_exam(q, context):
         await q.answer("प्रश्नपत्रिका निवडा.", show_alert=True)
         return
     con = db()
-    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time,end_time FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
+    paper = con.execute("SELECT name,question_count,total_minutes,join_window_seconds,start_time FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
     if not paper:
         con.close(); await q.answer("प्रश्नपत्रिका सापडली नाही.", show_alert=True); return
-    name, count, minutes, join_secs, start_time, end_time = paper
+    name, count, minutes, join_secs, start_time = paper
     questions = con.execute("SELECT q.id,q.question,q.a,q.b,q.c,q.d,q.correct,q.subject FROM paper_questions pq JOIN questions q ON q.id=pq.question_id WHERE pq.paper_id=? ORDER BY pq.position", (paper_id,)).fetchall()
     con.close()
     if len(questions) != count:
@@ -758,7 +813,6 @@ async def start_exam(q, context):
     await q.message.reply_text(
         f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\n"
         f"Start Time: {start_time}\n"
-        f"End Time: {end_time}\n"
         f"कालावधी: {minutes} मिनिटे\n"
         f"Join Window: {join_secs} सेकंद\n\n"
         "विद्यार्थ्यांना हा मेसेज फॉरवर्ड करा. खालील START TEST बटणावर क्लिक करून विद्यार्थी बॉटमध्ये टेस्ट सुरू करू शकतील.",
@@ -769,7 +823,6 @@ async def start_exam(q, context):
             await context.bot.send_message(
                 CHANNEL_ID,
                 f"📄 {name}\nStart Time: {start_time}\n"
-                f"End Time: {end_time}\n"
                 f"कालावधी: {minutes} मिनिटे\n"
                 f"Join Window: {join_secs} सेकंद\n\n"
                 "टेस्टमध्ये सहभागी होण्यासाठी खालील बटण दाबा.",
@@ -1296,35 +1349,29 @@ async def show_dashboard(q):
 
 async def paper_buttons(q, action):
     con = db()
-    rows = con.execute("SELECT paper_id,name,exam_date,question_count,total_minutes,join_window_seconds,start_time,end_time FROM papers ORDER BY paper_id").fetchall()
+    rows = con.execute("SELECT paper_id,name,exam_date,question_count,total_minutes,join_window_seconds FROM papers ORDER BY paper_id").fetchall()
     con.close()
     await q.answer()
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका तयार नाही. आधी 'नवीन प्रश्नपत्रिका तयार करा' निवडा.")
         return
     buttons = []
-    for pid, name, date, count, minutes, join_secs, start_time, end_time in rows:
-        buttons.append([InlineKeyboardButton(f"{name} ({start_time}-{end_time}, {count} प्रश्न)", callback_data=f"{action}:{pid}")])
+    for pid, name, date, count, minutes, join_secs in rows:
+        buttons.append([InlineKeyboardButton(f"{name} ({count} प्रश्न, {minutes} मि., Join {join_secs} से.)", callback_data=f"{action}:{pid}")])
     await q.message.reply_text("प्रश्नपत्रिका निवडा:", reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def show_paper_list(q):
     con = db()
-    rows = con.execute("SELECT p.paper_id,p.name,p.start_time,p.end_time,p.question_count,p.total_minutes,p.join_window_seconds,COUNT(pq.question_id) FROM papers p LEFT JOIN paper_questions pq ON pq.paper_id=p.paper_id GROUP BY p.paper_id ORDER BY p.exam_date,p.paper_id").fetchall()
+    rows = con.execute("SELECT p.paper_id,p.name,p.start_time,p.question_count,p.total_minutes,p.join_window_seconds,COUNT(pq.question_id) FROM papers p LEFT JOIN paper_questions pq ON pq.paper_id=p.paper_id GROUP BY p.paper_id ORDER BY p.exam_date,p.paper_id").fetchall()
     con.close(); await q.answer()
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका नाहीत."); return
-    for pid,name,start_time,end_time,count,minutes,join_secs,added in rows:
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✏️ नाव बदला", callback_data=f"paperedit:name:{pid}")],
-            [InlineKeyboardButton("🕒 Start Time बदला", callback_data=f"paperedit:start:{pid}")],
-            [InlineKeyboardButton("🏁 End Time बदला", callback_data=f"paperedit:end:{pid}")],
-            [InlineKeyboardButton("⏳ Joining Window बदला", callback_data=f"paperedit:join:{pid}")],
-            [InlineKeyboardButton("📝 प्रश्न बदला",callback_data=f"paperreplace:{pid}")]
-        ])
+    for pid,name,start_time,count,minutes,join_secs,added in rows:
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ नाव / वेळ / Join Window एडिट", callback_data=f"paperedit:{pid}")],[InlineKeyboardButton("📝 प्रश्न बदला",callback_data=f"paperreplace:{pid}")]])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nप्रश्नसंख्या: {count}\n"
-            f"Start Time: {start_time}\nEnd Time: {end_time}\nवेळ: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
+            f"Start Time: {start_time}\nवेळ: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
             reply_markup=keyboard
         )
 
@@ -1391,21 +1438,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_paper_list(q)
 
     elif data.startswith("paperedit:"):
-        _, field, paper_id_text = data.split(":", 2)
-        paper_id = int(paper_id_text)
-        modes = {
-            "name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
-            "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM किंवा 23:00):"),
-            "end": ("paper_edit_end", "नवीन End Time द्या (उदा. 12:30 PM किंवा 14:30):"),
-            "join": ("paper_edit_join", "नवीन Joining Window सेकंदात द्या (उदा. 30, 60, 120):")
-        }
-        if field not in modes:
-            await q.answer("अवैध पर्याय.", show_alert=True); return
-        mode, prompt = modes[field]
+        paper_id = int(data.split(":")[1])
         context.user_data.clear()
-        context.user_data.update({"paper_id": paper_id, "mode": mode})
+        context.user_data.update({"paper_id": paper_id, "mode": "paper_edit_name"})
         await q.answer()
-        await q.message.reply_text(prompt)
+        await q.message.reply_text("नवीन पेपर नाव लिहा:")
 
     elif data == "paper_start":
         await paper_buttons(q, "paperstart")
