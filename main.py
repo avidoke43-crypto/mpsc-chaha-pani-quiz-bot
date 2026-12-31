@@ -427,7 +427,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paper_edit_modes = {
         "paper_edit_name": "name",
         "paper_edit_start": "start_time",
-        "paper_edit_minutes": "total_minutes",
+        "paper_edit_end": "total_minutes",
         "paper_edit_join": "join_window_seconds"
     }
     if mode in paper_edit_modes:
@@ -451,16 +451,8 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         con = db()
         con.execute(f"UPDATE papers SET {key}=? WHERE paper_id=?", (value, paper_id))
         con.commit(); con.close()
-        sequence = {"paper_edit_name": ("paper_edit_start", "नवीन Start Time द्या (उदा. 11:00 AM):"),
-                    "paper_edit_start": ("paper_edit_minutes", "नवीन परीक्षा कालावधी (मिनिटे) द्या:"),
-                    "paper_edit_minutes": ("paper_edit_join", "नवीन Join Window (सेकंद) द्या:")}
-        if mode in sequence:
-            next_mode, prompt = sequence[mode]
-            context.user_data["mode"] = next_mode
-            await update.message.reply_text("सेव्ह झाले. " + prompt)
-        else:
-            context.user_data.clear()
-            await update.message.reply_text("✅ प्रश्नपत्रिकेची सर्व माहिती अपडेट झाली.")
+        context.user_data.clear()
+        await update.message.reply_text("✅ निवडलेली माहिती अपडेट झाली.")
         return
 
     if mode == "paper_name":
@@ -809,8 +801,17 @@ async def start_exam(q, context):
     await q.answer()
     await q.message.reply_text(f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nलिंक (Start Time नंतर Join Window मध्येच प्रवेश):\n{link}")
     if CHANNEL_ID:
-        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nसहभाग लिंक: {link}", protect_content=True)
-        except Exception: log.exception("Channel announcement failed")
+        try:
+            await context.bot.send_message(
+                CHANNEL_ID,
+                f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nपरीक्षेत सहभागी होण्यासाठी खालील बटण दाबा.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🚀 Start Test", url=link)
+                ]]),
+                protect_content=True
+            )
+        except Exception:
+            log.exception("Channel announcement failed")
     monitor_task = asyncio.create_task(exam_monitor(context.application, exam_id))
 
 
@@ -971,11 +972,11 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "started": time.monotonic(),
         "submitted": False
     }
+    await update.message.reply_text("🎯 All the Best!\n\nतुमची परीक्षा सुरू होत आहे. आत्मविश्वासाने प्रत्येक प्रश्न सोडवा. शुभेच्छा! ❤️")
     participants[user.id]["timer_task"] = asyncio.create_task(student_timer(context.application, user.id, participants[user.id], exam_id))
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
-    await update.message.reply_text("✅ परीक्षा सुरू होत आहे. शुभेच्छा!")
 
 
 async def send_current_question(application, uid, p):
@@ -1071,7 +1072,11 @@ async def send_delayed_result(application, uid, exam_id, count, score, attempted
     """Deliver final result and answer review after the exam has ended."""
     try:
         con=db()
-        rows=con.execute("SELECT score,attempted,elapsed_seconds FROM results WHERE exam_id=? ORDER BY score DESC, elapsed_seconds ASC",(exam_id,)).fetchall()
+        rows=con.execute("""SELECT score,attempted,elapsed_seconds FROM results
+            WHERE exam_id=?
+            ORDER BY score DESC,
+                     CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END ASC
+        """, (exam_id,)).fetchall()
         rank=1
         for row in rows:
             if row[0] == score and row[2] == elapsed: break
@@ -1182,6 +1187,11 @@ async def submit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p["submitted"] = True
     p["event"].set()
     await q.answer("टेस्ट सबमिट झाली!")
+    await context.bot.send_message(
+        uid,
+        "🎉 Congratulations!\n\nतुम्ही तुमची टेस्ट यशस्वीरीत्या सबमिट केली आहे. तुमच्या पुढील वाटचालीसाठी खूप शुभेच्छा! ❤️",
+        protect_content=True
+    )
 
     try:
         await q.edit_message_reply_markup(reply_markup=None)
@@ -1348,10 +1358,16 @@ async def show_paper_list(q):
     if not rows:
         await q.message.reply_text("अजून प्रश्नपत्रिका नाहीत."); return
     for pid,name,start_time,count,minutes,join_secs,added in rows:
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("✏️ नाव / वेळ / Join Window एडिट", callback_data=f"paperedit:{pid}")],[InlineKeyboardButton("📝 प्रश्न बदला",callback_data=f"paperreplace:{pid}")]])
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ नाव एडिट", callback_data=f"papereditfield:{pid}:name")],
+            [InlineKeyboardButton("🕒 Start Time एडिट", callback_data=f"papereditfield:{pid}:start")],
+            [InlineKeyboardButton("⏱️ End Time (मिनिटे) एडिट", callback_data=f"papereditfield:{pid}:end")],
+            [InlineKeyboardButton("🚪 Joining Window एडिट", callback_data=f"papereditfield:{pid}:join")],
+            [InlineKeyboardButton("📝 प्रश्न बदला",callback_data=f"paperreplace:{pid}")]
+        ])
         await q.message.reply_text(
             f"📄 ID: {pid}\n{name}\nप्रश्नसंख्या: {count}\n"
-            f"Start Time: {start_time}\nवेळ: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
+            f"Start Time: {start_time}\nEnd Time / कालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\nजोडलेले प्रश्न: {added}\nअजून प्रश्न जोडा: {max(0,count-added)}",
             reply_markup=keyboard
         )
 
@@ -1417,12 +1433,23 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "paper_list":
         await show_paper_list(q)
 
-    elif data.startswith("paperedit:"):
-        paper_id = int(data.split(":")[1])
+    elif data.startswith("papereditfield:"):
+        _, paper_id, field = data.split(":")
+        paper_id = int(paper_id)
+        field_modes = {
+            "name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
+            "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 5:00 PM किंवा 17:00):"),
+            "end": ("paper_edit_end", "End Time / परीक्षेचा कालावधी मिनिटांत द्या (उदा. 30):"),
+            "join": ("paper_edit_join", "Joining Window सेकंदांत द्या (उदा. 30, 60, 120):")
+        }
+        if field not in field_modes:
+            await q.answer("अवैध पर्याय.", show_alert=True)
+            return
+        mode, prompt = field_modes[field]
         context.user_data.clear()
-        context.user_data.update({"paper_id": paper_id, "mode": "paper_edit_name"})
+        context.user_data.update({"paper_id": paper_id, "mode": mode})
         await q.answer()
-        await q.message.reply_text("नवीन पेपर नाव लिहा:")
+        await q.message.reply_text(prompt)
 
     elif data == "paper_start":
         await paper_buttons(q, "paperstart")
