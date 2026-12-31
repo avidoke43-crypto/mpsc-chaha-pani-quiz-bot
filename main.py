@@ -806,31 +806,11 @@ async def start_exam(q, context):
     participants = {}; student_tasks = {}
     me = await context.bot.get_me()
     link = f"https://t.me/{me.username}?start=exam_{exam_id}"
-    start_keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("▶️ START TEST", url=link)
-    ]])
     await q.answer()
-    await q.message.reply_text(
-        f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\n"
-        f"Start Time: {start_time}\n"
-        f"कालावधी: {minutes} मिनिटे\n"
-        f"Join Window: {join_secs} सेकंद\n\n"
-        "विद्यार्थ्यांना हा मेसेज फॉरवर्ड करा. खालील START TEST बटणावर क्लिक करून विद्यार्थी बॉटमध्ये टेस्ट सुरू करू शकतील.",
-        reply_markup=start_keyboard
-    )
+    await q.message.reply_text(f"✅ प्रश्नपत्रिका शेड्यूल झाली: {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nलिंक (Start Time नंतर Join Window मध्येच प्रवेश):\n{link}")
     if CHANNEL_ID:
-        try:
-            await context.bot.send_message(
-                CHANNEL_ID,
-                f"📄 {name}\nStart Time: {start_time}\n"
-                f"कालावधी: {minutes} मिनिटे\n"
-                f"Join Window: {join_secs} सेकंद\n\n"
-                "टेस्टमध्ये सहभागी होण्यासाठी खालील बटण दाबा.",
-                reply_markup=start_keyboard,
-                protect_content=True
-            )
-        except Exception:
-            log.exception("Channel announcement failed")
+        try: await context.bot.send_message(CHANNEL_ID, f"📄 {name}\nStart Time: {start_time}\nकालावधी: {minutes} मिनिटे\nJoin Window: {join_secs} सेकंद\n\nसहभाग लिंक: {link}", protect_content=True)
+        except Exception: log.exception("Channel announcement failed")
     monitor_task = asyncio.create_task(exam_monitor(context.application, exam_id))
 
 
