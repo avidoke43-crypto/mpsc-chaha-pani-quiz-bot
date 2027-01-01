@@ -983,13 +983,15 @@ async def join_exam(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "submitted": False
     }
     await update.message.reply_text("🎯 All the Best!\n\nतुमची परीक्षा सुरू होत आहे. आत्मविश्वासाने प्रत्येक प्रश्न सोडवा. शुभेच्छा! ❤️")
-    participants[user.id]["timer_task"] = asyncio.create_task(student_timer(context.application, user.id, participants[user.id], exam_id))
+    # वेळ सर्व्हरवर तपासली जाते; प्रत्येक विद्यार्थ्यासाठी दर सेकंदाला Telegram edit
+    # पाठवणारा timer task तयार करत नाही. त्यामुळे मोठ्या गर्दीत API वरचा भार कमी होतो.
     student_tasks[user.id] = asyncio.create_task(
         run_student(context.application, user.id, exam_id)
     )
 
 
 async def send_current_question(application, uid, p):
+    """Send the first question, then reuse the same Telegram message for every next question."""
     qid, question, a, b, c, d, correct, *_ = p["questions"][p["index"]]
     options = [(a, 0), (b, 1), (c, 2), (d, 3)]
     random.shuffle(options)
@@ -1002,12 +1004,34 @@ async def send_current_question(application, uid, p):
     ] for i, (value, _) in enumerate(options)]
     keyboard.append([InlineKeyboardButton("⏭️ स्किप", callback_data=f"skip:{uid}:{p['index']}")])
 
-    msg = await application.bot.send_message(
-        uid,
+    remaining = 0
+    if active_exam and active_exam.get("id"):
+        remaining = max(0, int(active_exam["deadline"] - time.monotonic()))
+    mins, secs = divmod(remaining, 60)
+    message_text = (
         f"📚 MPSC Chaha Pani\n\n"
-        f"प्रश्न {p['index']+1}/{len(p['questions'])}\n\n{question}\n\n"
-        "उत्तर निवडल्यानंतर पुढील प्रश्न दिसेल.",
-        reply_markup=InlineKeyboardMarkup(keyboard), protect_content=True
+        f"प्रश्न {p['index']+1}/{len(p['questions'])}\n"
+        f"⏳ उरलेला वेळ (प्रश्न दाखवताना): {mins:02d}:{secs:02d}\n\n"
+        f"{question}\n\n"
+        "उत्तर निवडल्यानंतर हाच मेसेज पुढील प्रश्न दाखवेल."
+    )
+    markup = InlineKeyboardMarkup(keyboard)
+
+    if p.get("message_id"):
+        try:
+            await application.bot.edit_message_text(
+                chat_id=uid,
+                message_id=p["message_id"],
+                text=message_text,
+                reply_markup=markup
+            )
+            return
+        except Exception as exc:
+            # If Telegram no longer permits editing, fall back to a new message.
+            log.warning("Could not edit question message for %s: %s", uid, exc)
+
+    msg = await application.bot.send_message(
+        uid, message_text, reply_markup=markup, protect_content=True
     )
     p["message_id"] = msg.message_id
 
@@ -1062,8 +1086,28 @@ async def run_student(application, uid, exam_id):
             except Exception: pass
             p["index"] += 1
         if p["index"] >= count and active_exam and active_exam.get("id")==exam_id and active_exam.get("active") and not p.get("submitted"):
-            msg=await application.bot.send_message(uid,"✅ सर्व प्रश्न पूर्ण झाले. टेस्ट जमा करण्यासाठी सबमिट बटण दाबा.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📨 टेस्ट सबमिट करा",callback_data=f"submit:{uid}")]]),protect_content=True)
-            p["submit_message_id"]=msg.message_id
+            submit_markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("📨 टेस्ट सबमिट करा", callback_data=f"submit:{uid}")
+            ]])
+            submit_text = "✅ सर्व प्रश्न पूर्ण झाले.\n\nटेस्ट जमा करण्यासाठी खालील बटण दाबा."
+            if p.get("message_id"):
+                try:
+                    await application.bot.edit_message_text(
+                        chat_id=uid, message_id=p["message_id"],
+                        text=submit_text, reply_markup=submit_markup
+                    )
+                except Exception:
+                    msg = await application.bot.send_message(
+                        uid, submit_text, reply_markup=submit_markup,
+                        protect_content=True
+                    )
+                    p["message_id"] = msg.message_id
+            else:
+                msg = await application.bot.send_message(
+                    uid, submit_text, reply_markup=submit_markup,
+                    protect_content=True
+                )
+                p["message_id"] = msg.message_id
             remaining=max(0,active_exam["deadline"]-time.monotonic()); p["event"].clear()
             try: await asyncio.wait_for(p["event"].wait(),timeout=remaining)
             except asyncio.TimeoutError: pass
