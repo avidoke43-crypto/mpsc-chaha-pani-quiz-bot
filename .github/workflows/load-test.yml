@@ -1,0 +1,39 @@
+
+name: MPSC Test 5000 Database Load Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mpsc-test5000-load-test
+  cancel-in-progress: false
+
+jobs:
+  database-load-test:
+    name: 5000 Users and 100 Questions
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install psycopg2-binary
+
+      - name: Run database load test
+        env:
+          DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+          LOAD_USERS: "5000"
+          LOAD_QUESTIONS: "100"
+          LOAD_WORKERS: "20"
+          LOAD_DB_POOL: "20"
+        run: python load_test_5000.py
