@@ -138,7 +138,26 @@ class PGConnection:
 
 def db():
     return PGConnection()
+def get_setting(key, default=None):
+    defaults = {
+        "question_count": "20",
+        "total_minutes": "15",
+        "join_window_seconds": "60"
+    }
 
+    con = db()
+    try:
+        row = con.execute(
+            "SELECT value FROM settings WHERE key=?",
+            (key,)
+        ).fetchone()
+
+        if row:
+            return row[0]
+
+        return defaults.get(key, default)
+    finally:
+        con.close()
 
 def init_db():
     con = db()
