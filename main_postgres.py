@@ -49,6 +49,21 @@ monitor_task = None
 SUBJECTS = ["भूगोल", "राज्यशास्त्र", "इतिहास", "अर्थशास्त्र", "चालू घडामोडी", "बुद्धिमत्ता चाचणी", "गणित", "विज्ञान"]
 
 
+def parse_start_time(value: str) -> str:
+    """Normalize an admin-entered start time to 24-hour HH:MM."""
+    if not isinstance(value, str):
+        raise ValueError("Invalid time")
+    value = value.strip().upper().replace(".", ":")
+    formats = ("%I:%M %p", "%I %p")
+    for fmt in formats:
+        try:
+            parsed = datetime.datetime.strptime(value, fmt)
+            return parsed.strftime("%H:%M")
+        except ValueError:
+            continue
+    raise ValueError("वेळ 11:00 AM किंवा 23:00 स्वरूपात द्या.")
+
+
 # ---------- POSTGRESQL DATABASE ----------
 class PGCursor:
     def __init__(self, connection):
@@ -492,7 +507,7 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 value = parse_start_time(text_value)
             except ValueError:
-                await update.message.reply_text("वेळ 11:00 AM किंवा 23:00 स्वरूपात द्या. उदा. 11:00 AM")
+                await update.message.reply_text("वेळ फक्त 12 तासांच्या स्वरूपात AM/PM सह द्या. उदा. 11:00 AM किंवा 5:30 PM")
                 return
         elif key in ("question_count", "total_minutes", "join_window_seconds"):
             try:
@@ -620,14 +635,14 @@ async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["paper_data"]["join_window_seconds"] = join_secs
         context.user_data["mode"] = "paper_library_start"
-        await update.message.reply_text("प्रश्नपत्रिकेचा Start Time द्या (उदा. 11:00 AM किंवा 23:00).")
+        await update.message.reply_text("प्रश्नपत्रिकेचा Start Time द्या (फक्त 12 तासांचे घड्याळ: उदा. 11:00 AM किंवा 5:30 PM).")
         return
 
     if mode == "paper_library_start":
         try:
             start_time = parse_start_time(text_value)
         except ValueError:
-            await update.message.reply_text("वेळ 11:00 AM किंवा 23:00 स्वरूपात द्या. उदा. 11:00 AM")
+            await update.message.reply_text("वेळ फक्त 12 तासांच्या स्वरूपात AM/PM सह द्या. उदा. 11:00 AM किंवा 5:30 PM")
             return
         context.user_data["paper_data"]["start_time"] = start_time
         data = context.user_data["paper_data"]
@@ -1329,7 +1344,6 @@ async def show_results(q, paper_id=None):
         await q.message.reply_text(output[i:i+3500])
 
 
-
 async def show_dashboard(q):
     con = db()
     try:
@@ -1345,45 +1359,40 @@ async def show_dashboard(q):
             return
 
         exam_id, total_questions = latest
-
         students = con.execute("""
             SELECT name, username, score, elapsed_seconds
             FROM results
             WHERE exam_id=?
             ORDER BY score DESC,
-                     CASE WHEN elapsed_seconds IS NULL
-                     THEN 999999999 ELSE elapsed_seconds END ASC
+                     CASE WHEN elapsed_seconds IS NULL THEN 999999999
+                          ELSE elapsed_seconds END ASC,
+                     name COLLATE NOCASE ASC
         """, (exam_id,)).fetchall()
-
-        if not students:
-            await q.message.reply_text("अजून निकाल उपलब्ध नाही.")
-            return
-
-        output = ["🏆 MPSC Chaha Pani - Admin Ranking", ""]
-
-        for name, username, score, elapsed in students:
-            display_name = f"@{username}" if username else name
-
-            if elapsed is None:
-                time_text = "वेळ उपलब्ध नाही"
-            else:
-                seconds = max(0, int(elapsed))
-                time_text = f"{seconds // 60} मिनिटे {seconds % 60} सेकंद"
-
-            output.append(
-                f"👤 Username: {display_name}\n"
-                f"🎯 गुण: {float(score):.2f}/{total_questions}\n"
-                f"⏱️ वेळ: {time_text}\n"
-            )
-
-        message = "\n".join(output)
-
-        for i in range(0, len(message), 3500):
-            await q.message.reply_text(message[i:i+3500])
-
     finally:
         con.close()
 
+    if not students:
+        await q.message.reply_text("अजून विद्यार्थ्यांचे निकाल उपलब्ध नाहीत.")
+        return
+
+    output = ["🏆 MPSC Chaha Pani — Admin Ranking", ""]
+    for rank, (name, username, score, elapsed) in enumerate(students, 1):
+        display_name = f"@{username}" if username else name
+        if elapsed is None:
+            time_text = "वेळ उपलब्ध नाही"
+        else:
+            seconds = max(0, int(elapsed))
+            time_text = f"{seconds // 60} मिनिटे {seconds % 60} सेकंद"
+
+        output.append(
+            f"{rank}. {display_name}\n"
+            f"गुण: {float(score or 0):.2f}/{total_questions}\n"
+            f"वेळ: {time_text}\n"
+        )
+
+    message = "\n".join(output)
+    for i in range(0, len(message), 3500):
+        await q.message.reply_text(message[i:i + 3500])
 
 
 async def paper_buttons(q, action):
@@ -1487,7 +1496,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         paper_id = int(paper_id)
         field_modes = {
             "name": ("paper_edit_name", "नवीन प्रश्नपत्रिकेचे नाव लिहा:"),
-            "start": ("paper_edit_start", "नवीन Start Time द्या (उदा. 5:00 PM किंवा 17:00):"),
+            "start": ("paper_edit_start", "नवीन Start Time द्या (फक्त 12 तासांचे घड्याळ: उदा. 5:00 PM किंवा 11:30 AM):"),
             "end": ("paper_edit_end", "End Time / परीक्षेचा कालावधी मिनिटांत द्या (उदा. 30):"),
             "join": ("paper_edit_join", "Joining Window सेकंदांत द्या (उदा. 30, 60, 120):")
         }
