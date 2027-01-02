@@ -1329,6 +1329,7 @@ async def show_results(q, paper_id=None):
         await q.message.reply_text(output[i:i+3500])
 
 
+
 async def show_dashboard(q):
     con = db()
     try:
@@ -1344,40 +1345,45 @@ async def show_dashboard(q):
             return
 
         exam_id, total_questions = latest
+
         students = con.execute("""
             SELECT name, username, score, elapsed_seconds
             FROM results
             WHERE exam_id=?
             ORDER BY score DESC,
-                     CASE WHEN elapsed_seconds IS NULL THEN 999999999
-                          ELSE elapsed_seconds END ASC,
-                     name COLLATE NOCASE ASC
+                     CASE WHEN elapsed_seconds IS NULL
+                     THEN 999999999 ELSE elapsed_seconds END ASC
         """, (exam_id,)).fetchall()
+
+        if not students:
+            await q.message.reply_text("अजून निकाल उपलब्ध नाही.")
+            return
+
+        output = ["🏆 MPSC Chaha Pani - Admin Ranking", ""]
+
+        for name, username, score, elapsed in students:
+            display_name = f"@{username}" if username else name
+
+            if elapsed is None:
+                time_text = "वेळ उपलब्ध नाही"
+            else:
+                seconds = max(0, int(elapsed))
+                time_text = f"{seconds // 60} मिनिटे {seconds % 60} सेकंद"
+
+            output.append(
+                f"👤 Username: {display_name}\n"
+                f"🎯 गुण: {float(score):.2f}/{total_questions}\n"
+                f"⏱️ वेळ: {time_text}\n"
+            )
+
+        message = "\n".join(output)
+
+        for i in range(0, len(message), 3500):
+            await q.message.reply_text(message[i:i+3500])
+
     finally:
         con.close()
 
-    if not students:
-        await q.message.reply_text("अजून विद्यार्थ्यांचे निकाल उपलब्ध नाहीत.")
-        return
-
-    output = ["🏆 MPSC Chaha Pani — Admin Ranking", ""]
-    for rank, (name, username, score, elapsed) in enumerate(students, 1):
-        display_name = f"@{username}" if username else name
-        if elapsed is None:
-            time_text = "वेळ उपलब्ध नाही"
-        else:
-            seconds = max(0, int(elapsed))
-            time_text = f"{seconds // 60} मिनिटे {seconds % 60} सेकंद"
-
-        output.append(
-            f"{rank}. {display_name}\n"
-            f"गुण: {float(score or 0):.2f}/{total_questions}\n"
-            f"वेळ: {time_text}\n"
-        )
-
-    message = "\n".join(output)
-    for i in range(0, len(message), 3500):
-        await q.message.reply_text(message[i:i + 3500])
 
 
 async def paper_buttons(q, action):
