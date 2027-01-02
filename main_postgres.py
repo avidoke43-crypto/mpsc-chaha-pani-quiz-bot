@@ -18,14 +18,6 @@ from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters
 )
-def parse_start_time(value):
-    value = value.strip()
-    for fmt in ("%I:%M %p", "%H:%M", "%I:%M%p"):
-        try:
-            return datetime.datetime.strptime(value, fmt).strftime("%H:%M")
-        except ValueError:
-            pass
-    raise ValueError("Invalid start time")
 
 # ---------- CONFIG ----------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -146,6 +138,8 @@ class PGConnection:
 
 def db():
     return PGConnection()
+
+
 def get_setting(key, default=None):
     defaults = {
         "question_count": "20",
@@ -166,7 +160,7 @@ def get_setting(key, default=None):
         return defaults.get(key, default)
     finally:
         con.close()
-
+        
 def init_db():
     con = db()
     cur = con.raw.cursor()
@@ -1337,82 +1331,53 @@ async def show_results(q, paper_id=None):
 
 async def show_dashboard(q):
     con = db()
-    latest = con.execute(
-        "SELECT exam_id,question_count,total_minutes,status,started_at "
-        "FROM exams ORDER BY started_at DESC LIMIT 1"
-    ).fetchone()
-    await q.answer()
-    if not latest:
+    try:
+        latest = con.execute(
+            "SELECT exam_id, question_count FROM exams "
+            "ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+
+        await q.answer()
+
+        if not latest:
+            await q.message.reply_text("अजून कोणतीही परीक्षा घेतलेली नाही.")
+            return
+
+        exam_id, total_questions = latest
+        students = con.execute("""
+            SELECT name, username, score, elapsed_seconds
+            FROM results
+            WHERE exam_id=?
+            ORDER BY score DESC,
+                     CASE WHEN elapsed_seconds IS NULL THEN 999999999
+                          ELSE elapsed_seconds END ASC,
+                     name COLLATE NOCASE ASC
+        """, (exam_id,)).fetchall()
+    finally:
         con.close()
-        await q.message.reply_text("अजून कोणतीही परीक्षा घेतलेली नाही.")
+
+    if not students:
+        await q.message.reply_text("अजून विद्यार्थ्यांचे निकाल उपलब्ध नाहीत.")
         return
 
-    exam_id, total_questions, total_minutes, status, started_at = latest
-    total_joined, submitted, incomplete = con.execute("""
-        SELECT COUNT(*),
-               COALESCE(SUM(CASE WHEN completed=1 THEN 1 ELSE 0 END),0),
-               COALESCE(SUM(CASE WHEN completed=0 THEN 1 ELSE 0 END),0)
-        FROM results WHERE exam_id=?
-    """, (exam_id,)).fetchone()
-
-    summary = (
-        "📊 MPSC Chaha Pani – टेस्ट डॅशबोर्ड\n\n"
-        f"परीक्षेची स्थिती: {status}\n"
-        f"एकूण प्रश्न: {total_questions}\n"
-        f"एकूण वेळ: {total_minutes} मिनिटे\n"
-        f"एकूण सहभागी विद्यार्थी: {total_joined}\n"
-        f"टेस्ट सबमिट केले: {submitted}\n"
-        f"अपूर्ण / वेळेत न सबमिट: {incomplete}\n"
-        "रँकिंग: सर्वाधिक बरोबर उत्तरे प्रथम; गुण समान असल्यास कमी वेळेला प्राधान्य.\n"
-        "ही रँकिंग फक्त Admin Dashboard मध्ये दिसेल.\n"
-    )
-    await q.message.reply_text(summary)
-
-    students = con.execute("""
-        SELECT user_id,name,username,score,attempted,elapsed_seconds,completed
-        FROM results WHERE exam_id=?
-        ORDER BY score DESC,
-                 CASE WHEN elapsed_seconds IS NULL THEN 999999999 ELSE elapsed_seconds END,
-                 name COLLATE NOCASE
-    """, (exam_id,)).fetchall()
-
-    for rank, (user_id, name, username, score, attempted, elapsed, completed) in enumerate(students, 1):
+    output = ["🏆 MPSC Chaha Pani — Admin Ranking", ""]
+    for rank, (name, username, score, elapsed) in enumerate(students, 1):
         display_name = f"@{username}" if username else name
-        elapsed_text = "नोंद नाही" if elapsed is None else (
-            f"{int(elapsed)//60} मि. {int(elapsed)%60} से."
+        if elapsed is None:
+            time_text = "वेळ उपलब्ध नाही"
+        else:
+            seconds = max(0, int(elapsed))
+            time_text = f"{seconds // 60} मिनिटे {seconds % 60} सेकंद"
+
+        output.append(
+            f"{rank}. {display_name}\n"
+            f"गुण: {float(score or 0):.2f}/{total_questions}\n"
+            f"वेळ: {time_text}\n"
         )
-        status_text = "सबमिट" if completed else "अपूर्ण"
-        lines = [
-            f"🏅 रँक: {rank} — {display_name}",
-            f"गुण: {float(score):.2f}/{total_questions} | सोडवलेले: {attempted}/{total_questions}",
-            f"एकूण वेळ: {elapsed_text} | स्थिती: {status_text}",
-        ]
-        answers = con.execute("""
-            SELECT eq.position, q.question, q.a, q.b, q.c, q.d, q.correct,
-                   ea.selected_original, ea.is_correct, ea.time_taken_seconds
-            FROM exam_questions eq
-            JOIN questions q ON q.id=eq.question_id
-            LEFT JOIN exam_answers ea
-              ON ea.exam_id=eq.exam_id AND ea.question_id=q.id AND ea.user_id=?
-            WHERE eq.exam_id=?
-            ORDER BY eq.position
-        """, (user_id, exam_id)).fetchall()
 
-        for pos, question, a, b, c, d, correct, selected, is_correct, seconds in answers:
-            opts = [a, b, c, d]
-            if selected is None:
-                answer_text = "उत्तर नाही"
-            else:
-                answer_text = f"पर्याय {selected+1} ({'बरोबर' if is_correct else 'चूक'})"
-            correct_text = f"पर्याय {correct+1}"
-            time_text = "—" if seconds is None else f"{seconds:.1f} से."
-            lines.append(
-                f"प्र. {pos+1}: {answer_text}; योग्य: {correct_text}; वेळ: {time_text}"
-            )
-
-        await q.message.reply_text("\n".join(lines))
-
-    con.close()
+    message = "\n".join(output)
+    for i in range(0, len(message), 3500):
+        await q.message.reply_text(message[i:i + 3500])
 
 
 async def paper_buttons(q, action):
