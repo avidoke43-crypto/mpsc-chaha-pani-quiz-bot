@@ -18,6 +18,14 @@ from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters
 )
+def parse_start_time(value):
+    value = value.strip()
+    for fmt in ("%I:%M %p", "%H:%M", "%I:%M%p"):
+        try:
+            return datetime.datetime.strptime(value, fmt).strftime("%H:%M")
+        except ValueError:
+            pass
+    raise ValueError("Invalid start time")
 
 # ---------- CONFIG ----------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
